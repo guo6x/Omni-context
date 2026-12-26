@@ -19,6 +19,7 @@ import { getDeviceNodeCap } from '@/lib/device';
 import { OMNI_SKILL_CONTENT, OMNI_SKILL_FILENAME } from '@/lib/omni-skill';
 
 import ModalDialog from './ModalDialog';
+import BackupRestore from './BackupRestore';
 import desktopPackage from '../../package.json';
 
 async function autostartIsEnabled(): Promise<boolean | undefined> {
@@ -111,6 +112,7 @@ export default function SettingsPanel({
   const [scenarioExpanded, setScenarioExpanded] = useState(true);
   // data tab 高级区块折叠状态（默认折叠）
   const [advancedDataExpanded, setAdvancedDataExpanded] = useState(false);
+  const [showLocalToken, setShowLocalToken] = useState(false);
 
   const fetchMcpData = async () => {
     try {
@@ -142,11 +144,15 @@ export default function SettingsPanel({
   };
 
   useEffect(() => {
-    if (activeTab === 'data') {
+    if (activeTab !== 'llm') setShowApiKey(false);
+    if (activeTab !== 'data') setAdvancedDataExpanded(false);
+    if (activeTab === 'data' && advancedDataExpanded) {
       fetchPairCode();
       fetchLocalApiToken();
+    } else {
+      setShowLocalToken(false);
     }
-  }, [activeTab]);
+  }, [activeTab, advancedDataExpanded]);
 
   const handleRegeneratePairCode = async () => {
     try {
@@ -410,7 +416,6 @@ export default function SettingsPanel({
   };
 
   // ===== 数据管理：备份/恢复 =====
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [dataBusy, setDataBusy] = useState(false);
 
   const handleExportAll = async () => {
@@ -428,7 +433,7 @@ export default function SettingsPanel({
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 30000);
       toast.success(t('toast.backup_downloaded'));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -453,64 +458,11 @@ export default function SettingsPanel({
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 30000);
       toast.success(t('toast.backup_downloaded'));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       toast.error(t('toast.export_failed'), msg);
-    } finally {
-      setDataBusy(false);
-    }
-  };
-
-  const handleRestoreClick = () => {
-    if (dataBusy) return;
-    fileInputRef.current?.click();
-  };
-
-  const handleRestoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    // 主线程后续会换成 toast；当前用 confirm/alert 把流程跑通即可。
-    const merge = window.confirm(t('toast.restore_mode_prompt'));
-    const mode = merge ? 'merge' : 'replace';
-    setDataBusy(true);
-    try {
-      const text = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
-        reader.readAsText(file);
-      });
-      let payload: any;
-      try {
-        payload = JSON.parse(text);
-      } catch {
-        throw new Error(t('toast.invalid_backup_json'));
-      }
-      const res = await apiFetch('/api/admin/import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...payload, mode }),
-      });
-      const result = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(result?.error || `HTTP ${res.status}`);
-      }
-      const c = result?.imported || {};
-      toast.success(
-        t('toast.restore_success').replace('{mode}', mode),
-        t('toast.restore_detail')
-          .replace('{entities}', String(c.entities ?? 0))
-          .replace('{relationships}', String(c.relationships ?? 0))
-          .replace('{core}', String(c.coreMemory ?? 0))
-          .replace('{archival}', String(c.archivalMemory ?? 0))
-          .replace('{notifications}', String(c.notifications ?? 0)),
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      toast.error(t('toast.restore_failed'), msg);
     } finally {
       setDataBusy(false);
     }
@@ -538,7 +490,7 @@ export default function SettingsPanel({
   useEffect(() => {
     let active = true;
     void import('@tauri-apps/api/app').then(({ getVersion }) => getVersion())
-      .then(value => { if (active) setVersion(value); }).catch(() => {});
+      .then(value => { if (active && value) setVersion(value); }).catch(() => {});
     return () => { active = false; };
   }, []);
 
@@ -1180,7 +1132,7 @@ export default function SettingsPanel({
                           type="button"
                           onClick={() => setShowApiKey(!showApiKey)}
                           className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white transition-colors"
-                          aria-label={showApiKey ? "Hide API Key" : "Show API Key"}
+                          aria-label={showApiKey ? (zh ? '隐藏密钥' : 'Hide API key') : (zh ? '查看密钥' : 'Show API key')}
                         >
                           {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                         </button>
@@ -1267,62 +1219,44 @@ export default function SettingsPanel({
               <div className="space-y-6">
                 <div>
                   <h3 className="text-lg font-semibold text-white">{t('settings.data')}</h3>
-                  <p className="text-xs text-gray-400 mt-1">{t('settings.dock_desc')}</p>
+                  <p className="text-sm leading-relaxed text-slate-300 mt-1">{t('settings.dock_desc')}</p>
                 </div>
 
                 <div className="space-y-4">
-                  <div className="p-4 bg-black/20 rounded-lg border border-white/5 flex items-center justify-between">
+                  <div className="p-4 bg-black/20 rounded-lg border border-white/10 flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
                     <div>
                       <div className="text-white font-medium">{t('settings.export_all')}</div>
-                      <div className="text-xs text-gray-500">{t('settings.export_desc')}</div>
+                      <div className="text-sm mt-1 text-slate-400">{t('settings.export_desc')}</div>
                     </div>
                     <button
                       onClick={handleExportAll}
                       disabled={dataBusy}
-                      className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                      className="shrink-0 px-4 py-2 bg-cyan-700 hover:bg-cyan-600 text-white rounded-lg text-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       {dataBusy ? t('settings.processing') : t('settings.export_json')}
                     </button>
                   </div>
 
-                  <div className="p-4 bg-black/20 rounded-lg border border-white/5 flex items-center justify-between">
+                  <BackupRestore disabled={dataBusy} />
+
+                  <div className="p-4 bg-black/20 rounded-lg border border-white/10 flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
                     <div>
                       <div className="text-white font-medium">{t('settings.export_obsidian_vault')}</div>
-                      <div className="text-xs text-gray-500">{t('settings.export_obsidian_desc')}</div>
+                      <div className="text-sm mt-1 text-slate-400">{t('settings.export_obsidian_desc')}</div>
                     </div>
                     <button
                       onClick={handleExportObsidianVault}
                       disabled={dataBusy}
-                      className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                      className="shrink-0 px-4 py-2 border border-white/15 hover:bg-white/10 text-slate-200 rounded-lg text-sm disabled:opacity-50"
                     >
-                      {dataBusy ? t('settings.processing') : t('settings.export_obsidian_vault')}
+                      {dataBusy ? t('settings.processing') : (zh ? '导出压缩包' : 'Export ZIP')}
                     </button>
-                  </div>
-
-                  <div className="p-4 bg-black/20 rounded-lg border border-white/5 flex items-center justify-between">
-                    <div>
-                      <div className="text-white font-medium">{t('settings.restore')}</div>
-                      <div className="text-xs text-gray-500">{t('settings.restore_desc')}</div>
-                    </div>
-                    <button
-                      onClick={handleRestoreClick}
-                      disabled={dataBusy}
-                      className="px-4 py-2 bg-white/5 border border-white/10 hover:bg-white/10 hover:border-cyan-700 hover:text-cyan-400 text-gray-300 rounded-lg text-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      {dataBusy ? t('settings.processing') : t('settings.choose_backup')}
-                    </button>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept="application/json,.json"
-                      onChange={handleRestoreFile}
-                      className="hidden"
-                    />
                   </div>
 
                   {/* 高级折叠区块：配对码 + 本地 API Token */}
                   <div className="pt-2">
                     <button
+                      aria-expanded={advancedDataExpanded}
                       onClick={() => setAdvancedDataExpanded(!advancedDataExpanded)}
                       className="flex items-center gap-2 text-sm text-gray-400 hover:text-white transition-colors"
                     >
@@ -1331,7 +1265,7 @@ export default function SettingsPanel({
                       ) : (
                         <ChevronRight className="w-4 h-4" />
                       )}
-                      <span className="font-medium">{zh ? '高级设置' : 'Advanced'}</span>
+                      <span className="font-medium">{zh ? '设备配对与本机密钥（含敏感信息）' : 'Device pairing and local token (sensitive)'}</span>
                     </button>
                   </div>
 
@@ -1391,12 +1325,21 @@ export default function SettingsPanel({
                               <span className="text-xs text-gray-500">{t('settings.local_token_label')}</span>
                               <div className="flex items-center gap-2 mt-1">
                                 <p className="text-sm font-mono text-cyan-400 bg-black/30 border border-white/10 rounded px-3 py-1.5 break-all select-all">
-                                  {localApiToken}
+                                  {showLocalToken ? localApiToken : '••••••••'}
                                 </p>
+                                <button type="button" onClick={() => setShowLocalToken(value => !value)}
+                                  aria-label={showLocalToken ? (zh ? '隐藏本机密钥' : 'Hide local token') : (zh ? '查看本机密钥' : 'Show local token')}
+                                  className="rounded-lg p-2 text-slate-300 hover:bg-white/10">
+                                  {showLocalToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                                </button>
                                 <button
-                                  onClick={() => {
-                                    navigator.clipboard.writeText(localApiToken);
-                                    toast.success(t('settings.local_token_copied'));
+                                  onClick={async () => {
+                                    try {
+                                      await navigator.clipboard.writeText(localApiToken);
+                                      toast.success(t('settings.local_token_copied'));
+                                    } catch {
+                                      toast.error(zh ? '未能复制，请检查剪贴板权限。' : 'Copy failed. Check clipboard access.');
+                                    }
                                   }}
                                   className="px-2 py-1.5 text-xs bg-white/5 border border-white/10 hover:bg-white/10 hover:border-cyan-700 hover:text-cyan-400 text-gray-300 rounded-lg transition-colors shrink-0"
                                   title={t('settings.local_token_copy')}
@@ -2124,6 +2067,7 @@ export default function SettingsPanel({
                 {capturePolicySyncError ? (zh ? '隐私设置需确认' : 'Privacy settings need attention')
                   : capturePolicySyncPending ? t('settings.privacy_pending')
                   : activeTab === 'privacy' ? (zh ? '设置已在本机确认' : 'Settings confirmed on this device')
+                  : activeTab === 'data' ? (zh ? '请勿分享备份文件、配对码或密钥' : 'Keep backups, pairing codes and keys private')
                   : t('settings.autosaved')}
               </span>
               <button type="button" onClick={dismiss}

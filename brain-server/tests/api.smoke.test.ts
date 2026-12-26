@@ -2,7 +2,8 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'http';
 import { AddressInfo } from 'net';
 import initDatabase, { Database } from '../src/db/sqlite.js';
-import { createServer } from '../src/api/routes.js';
+import { createServer, parseBody } from '../src/api/routes.js';
+import { PassThrough } from 'node:stream';
 import { MemoryDecayScheduler } from '../src/memory/decay-scheduler.js';
 import { decodeEmbedding } from '../src/utils/math.js';
 import { LLMExtractorPipeline } from '../src/graphrag/llm-pipeline.js';
@@ -758,6 +759,20 @@ describe('API smoke: ingest file', () => {
 });
 
 describe('API smoke: admin export', () => {
+  it('preserves backup text across split UTF-8 chunks and refuses damaged bytes', async () => {
+    const input = (chunks: Buffer[]) => {
+      const stream = Object.assign(new PassThrough(), { headers: { 'content-type': 'application/json' } });
+      const result = parseBody(stream as unknown as http.IncomingMessage);
+      for (const chunk of chunks) stream.write(chunk);
+      stream.end();
+      return result;
+    };
+    const original = { title: '资料复盘📌' };
+    const bytes = Buffer.from(JSON.stringify(original));
+    await expect(input(Array.from(bytes, byte => Buffer.from([byte])))).resolves.toEqual(original);
+    await expect(input([Buffer.from('{"title":"'), Buffer.from([0xff]), Buffer.from('"}')])).rejects.toThrow();
+  });
+
   it('returns 200 with full backup payload including entities array', async () => {
     const { status, body, headers } = await request('GET', '/api/admin/export');
     expect(status).toBe(200);
@@ -780,6 +795,41 @@ describe('API smoke: admin export', () => {
     });
     expect(Array.isArray(body.entities)).toBe(true);
     expect(headers['content-disposition']).toContain('attachment');
+  });
+
+  it('refuses a partial replacement before deleting any records', async () => {
+    const saved = await db.addEntity({ id: 'keep-before-restore', type: 'concept', name: 'Keep before restore' });
+    const { body: backup } = await request('GET', '/api/admin/export');
+    for (const invalid of [
+      { version: 1, exportedAt: backup.exportedAt },
+      { ...backup, entities: undefined },
+      { ...backup, discussions: undefined },
+      { ...backup, ingestionChunks: null },
+      { ...backup, relationships: {} },
+      { ...backup, entities: [null] },
+      { ...backup, discussions: [{ title: 'no record identity' }] },
+      { ...backup, exportedAt: 'not a timestamp' },
+    ]) {
+      const res = await request('POST', '/api/admin/import', { ...invalid, mode: 'replace' });
+      expect(res.status).toBe(400);
+      expect(await db.get('SELECT id FROM entities WHERE id = ?', [saved.id])).toEqual({ id: saved.id });
+    }
+  });
+
+  it('rolls back a replacement if the final database update fails', async () => {
+    const saved = await db.addEntity({ id: 'keep-on-error', type: 'concept', name: 'Keep on error' });
+    const { body: backup } = await request('GET', '/api/admin/export');
+    const write = vi.spyOn(db, 'setMeta').mockRejectedValueOnce(new Error('synthetic storage failure'));
+    try {
+      const response = await request('POST', '/api/admin/import', {
+        ...backup, mode: 'replace', entities: [], relationships: [], assertions: [],
+      });
+      expect(response.status).toBe(500);
+      expect(write).toHaveBeenCalledWith('embedding_rebuild_required', expect.any(String));
+      expect(await db.get('SELECT id FROM entities WHERE id = ?', [saved.id])).toEqual({ id: saved.id });
+    } finally {
+      write.mockRestore();
+    }
   });
 
   it('merges semantic IDs, preserves versions, applies tombstones, and remaps relationships', async () => {
