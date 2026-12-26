@@ -15,7 +15,7 @@ import HardwarePairingPanel from "@/components/HardwarePairingPanel";
 import OnboardingWizard from "@/components/OnboardingWizard";
 import RetainedPanel from "@/components/RetainedPanel";
 import ModalDialog from "@/components/ModalDialog";
-import { Zap, Settings, Minimize2, HelpCircle, Bell, X, Upload, AlertCircle, Sparkles, PictureInPicture2, Search, Scale, ChevronDown, ChevronUp, MoreHorizontal, Brain, RefreshCw } from "lucide-react";
+import { Shield, Settings, Minimize2, HelpCircle, Bell, X, Upload, AlertCircle, Sparkles, PictureInPicture2, Search, Scale, ChevronDown, ChevronUp, MoreHorizontal, Brain, RefreshCw } from "lucide-react";
 import { LogoMark } from "@/components/BrandMark";
 import { Entity, Relationship } from "@shared/types";
 import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
@@ -29,7 +29,7 @@ import WorkspaceNavigation, { WorkspaceSection } from "@/components/WorkspaceNav
 import { useConfirm } from "@/components/ConfirmDialog";
 import { apiFetch } from '@/lib/api-client';
 import { resolveNodeCap } from '@/lib/device';
-import { isCapturePolicyRevokedError } from '@/lib/capture-policy-presentation';
+import { getCapturePolicyTogglePresentation, isCapturePolicyRevokedError } from '@/lib/capture-policy-presentation';
 
 function activeElementForReturn(): HTMLElement | null {
   if (typeof document === 'undefined') return null;
@@ -182,6 +182,9 @@ function MainApp() {
     pending: capturePolicySyncPending,
   } = useCapturePolicySyncStatus();
   const capturePolicyNeedsSafeRecovery = isCapturePolicyRevokedError(capturePolicySyncError);
+  const captureState = getCapturePolicyTogglePresentation(
+    settings.behavior.capturePaused, capturePolicySyncError, capturePolicySyncPending,
+  ).state;
   const { status, hasConnectedOnce, addLog, triggerPrecipitate, triggerDecision, triggerReset, refreshTrigger } = useOmniContext();
   const { t, language, setLanguage } = useTranslation();
   const toast = useToast();
@@ -230,36 +233,51 @@ function MainApp() {
   const onboardingImportPendingRef = useRef(false);
   const [isLoadingGraph, setIsLoadingGraph] = useState(false);
   const graphRequestRef = useRef(0);
+  const graphNoticeRef = useRef<string | null>(null);
+  const [graphStatus, setGraphStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading');
+
+  const clearGraphNotice = useCallback(() => {
+    if (graphNoticeRef.current) toast.dismiss(graphNoticeRef.current);
+    graphNoticeRef.current = null;
+  }, [toast]);
+
+  useEffect(() => {
+    if (showSettings || showUpload) clearGraphNotice();
+  }, [showSettings, showUpload, isLoadingGraph, clearGraphNotice]);
 
   // 提到组件 scope，方便上传成功 / 手动操作后重拉
-  const fetchGraphData = useCallback(async () => {
+  const fetchGraphData = useCallback(async (manual = false) => {
     const requestId = ++graphRequestRef.current;
+    clearGraphNotice();
     setIsLoadingGraph(true);
     try {
       const response = await apiFetch('/api/graph/context', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ depth: 3, limit: resolveNodeCap(settings.appearance.graphNodeCap) }),
+        signal: AbortSignal.timeout(30000),
       });
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
       const data = await response.json();
       if (requestId !== graphRequestRef.current) return;
-      setEntities(data.entities || []);
-      setRelationships(data.relationships || []);
-      setGraphTotal(typeof data.total === 'number' ? data.total : (data.entities || []).length);
-    } catch (error) {
-      // 第一次 brain-server 还没起就别打扰用户；只在已有数据时刷新失败提示
-      if (requestId === graphRequestRef.current && entities.length > 0) {
-        toast.error(t('toast.refresh_failed'), String(error));
+      if (!Array.isArray(data?.entities) || !Array.isArray(data?.relationships)) {
+        throw new Error('Incomplete graph response');
       }
+      setEntities(data.entities);
+      setRelationships(data.relationships);
+      setGraphTotal(typeof data.total === 'number' ? data.total : data.entities.length);
+      setGraphStatus('ready');
+      if (manual) graphNoticeRef.current = toast.success(t('toast.refresh_success'));
+    } catch {
+      if (requestId !== graphRequestRef.current) return;
+      setGraphStatus('unavailable');
+      if (manual) graphNoticeRef.current = toast.error(t('toast.refresh_failed'), t('toast.refresh_retry'));
     } finally {
       if (requestId === graphRequestRef.current) setIsLoadingGraph(false);
     }
-    // toast / t / entities.length 在依赖列表里反而会抖动，这里只跟随 refreshTrigger 和节点上限
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings.appearance.graphNodeCap]);
+  }, [settings.appearance.graphNodeCap, t, toast, clearGraphNotice]);
 
   useEffect(() => {
     fetchGraphData();
@@ -397,7 +415,7 @@ function MainApp() {
     } finally {
       setIsLoadingDemo(false);
     }
-  }, [toast, fetchGraphData]);
+  }, [toast, fetchGraphData, t]);
 
   // 启动时 brain-server 就绪后，以及配置变更后，同步 LLM 配置到 brain-server
   useEffect(() => {
@@ -779,29 +797,28 @@ function MainApp() {
             </div>
           </div>
           
-          <div className="hidden xl:flex items-center gap-4 ml-8">
-            <div className="flex items-center gap-2">
-              <div className={`w-2 h-2 rounded-full ${status.brain_server_running ? 'bg-green-400' : 'bg-red-400'} animate-pulse`} />
-              <span className="text-xs text-gray-400">{t('status.brain_server')}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <div className={`w-2 h-2 rounded-full ${status.udp_listener_running ? 'bg-green-400' : 'bg-red-400'} animate-pulse`} />
-              <span className="text-xs text-gray-400">{t('status.udp_listener')}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <Zap className="w-3 h-3 text-yellow-400" />
-              <span className="text-xs text-gray-400">{t('status.shortcuts_available')}</span>
-            </div>
-          </div>
         </div>
 
         <div className="flex shrink-0 items-center gap-1 sm:gap-2 flex-wrap justify-end">
+          <button type="button" data-testid="header-privacy" data-state={captureState}
+            aria-label={t('header.capture_' + captureState) + ' · ' + t('settings.privacy_title')}
+            title={t('header.capture_' + captureState) + ' · ' + t('settings.privacy_title')}
+            onClick={() => { setSettingsTab('privacy'); setShowSettings(true); }}
+            className={`flex items-center gap-1.5 rounded-lg px-2 py-2 text-xs hover:bg-white/5 focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+              captureState === 'paused' ? 'text-slate-300' : captureState === 'active' ? 'text-cyan-300 bg-cyan-900/20'
+                : captureState === 'pending' ? 'text-slate-400' : 'text-amber-300'
+            }`}>
+            <Shield className="h-4 w-4" aria-hidden="true" />
+            <span className="hidden sm:inline">{t('header.capture_' + captureState)}</span>
+            <span className="sm:hidden">{t('header.short_' + captureState)}</span>
+          </button>
           {/* 搜索 / 问大脑 / 决策 已合并到图谱顶部的命令栏（Ctrl+K 聚焦） */}
           {/* [通用] 常驻上传按钮 */}
           <button
             onClick={() => setShowUpload(true)}
             className="flex items-center gap-1.5 px-2.5 py-1.5 text-sm text-cyan-400 hover:text-cyan-300 hover:bg-cyan-950/30 border border-cyan-800/40 rounded-lg transition-all"
             title={t('header.upload')}
+            aria-label={t('header.upload')}
           >
             <Upload className="w-4 h-4 text-cyan-400" />
             <span className="hidden lg:inline">{t('header.upload')}</span>
@@ -819,12 +836,14 @@ function MainApp() {
             <PictureInPicture2 className="w-4 h-4" />
           </button>
           <button
-            onClick={() => { fetchGraphData(); toast.success('已刷新图谱'); }}
-            className="p-2 text-gray-400 hover:text-white hover:bg-white/5 rounded-lg transition-colors"
-            title="刷新图谱（看新加进来的记忆）"
-            aria-label="刷新图谱（看新加进来的记忆）"
+            data-testid="header-refresh" type="button"
+            onClick={() => void fetchGraphData(true)}
+            disabled={isLoadingGraph} aria-busy={isLoadingGraph}
+            className="p-2 text-gray-400 hover:text-white hover:bg-white/5 rounded-lg transition-colors disabled:opacity-60"
+            title={t('header.refresh_graph')}
+            aria-label={t('header.refresh_graph')}
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className={`w-4 h-4 ${isLoadingGraph ? 'motion-safe:animate-spin' : ''}`} />
           </button>
           <div className="relative">
             <button
@@ -1031,6 +1050,27 @@ function MainApp() {
           onDataChanged={fetchGraphData}
           focusEntityId={focusEntityId}
           onFocusEntityReset={() => setFocusEntityId(undefined)}
+          emptyView={
+            graphStatus === 'unavailable' && status.brain_server_running ? (
+              <div role="status" className="mx-auto my-8 max-w-lg px-5 text-center text-sm text-slate-300">
+                <p>{t('empty.unavailable')}</p>
+                <button type="button" onClick={() => void fetchGraphData(true)} disabled={isLoadingGraph}
+                  className="mt-3 rounded-lg border border-cyan-500/40 px-4 py-2 text-cyan-300 disabled:opacity-50">
+                  {t('cmd.history_retry')}
+                </button>
+              </div>
+            ) : graphStatus === 'ready' && graphTotal === 0 && !emptyDismissed && status.brain_server_running ? (
+              <EmptyState
+                onLoadDemo={handleLoadDemo}
+                isLoadingDemo={isLoadingDemo}
+                onUploadClick={() => setShowUpload(true)}
+                onShowDecisionLog={() => { setWorkspaceSection("journey"); setShowDecisionLog(true); }}
+                onConnectMcp={() => { setSettingsTab('mcp'); setShowSettings(true); }}
+                onShowShortcuts={() => setShowShortcuts(true)}
+                onDismiss={() => setEmptyDismissed(true)}
+              />
+            ) : null
+          }
         />
 
         {graphTotal > entities.length && entities.length > 0 && (
@@ -1065,18 +1105,6 @@ function MainApp() {
               </button>
             </div>
           </div>
-        )}
-
-        {entities.length === 0 && !emptyDismissed && (
-          <EmptyState
-            onLoadDemo={handleLoadDemo}
-            isLoadingDemo={isLoadingDemo}
-            onUploadClick={() => setShowUpload(true)}
-            onShowDecisionLog={() => { setWorkspaceSection("journey"); setShowDecisionLog(true); }}
-            onConnectMcp={() => { setSettingsTab('mcp'); setShowSettings(true); }}
-            onShowShortcuts={() => setShowShortcuts(true)}
-            onDismiss={() => setEmptyDismissed(true)}
-          />
         )}
 
         <RetainedPanel visible={showUpload} name="upload" modal>
@@ -1154,6 +1182,7 @@ function MainApp() {
             onUpdateBehavior={updateBehavior}
             onUpdateLlmProvider={updateLlmProvider}
             onUpdateLanguage={setLanguage}
+            onRestored={fetchGraphData}
             onClose={() => setShowSettings(false)}
             defaultTab={settingsTab}
           />

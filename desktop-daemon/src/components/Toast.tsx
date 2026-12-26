@@ -17,6 +17,7 @@ import {
   ChevronDown,
   ChevronUp,
 } from 'lucide-react';
+import { useTranslation } from '@/hooks/useTranslation';
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
 
@@ -155,6 +156,7 @@ function ToastCard({
   onDismiss: (id: string) => void;
 }) {
   const { Icon, border, text, glow } = styleByType[toast.type];
+  const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const [paused, setPaused] = useState(false);
   const remainingRef = useRef<number>(toast.duration);
@@ -200,15 +202,16 @@ function ToastCard({
             <>
               <button
                 onClick={() => setExpanded((v) => !v)}
+                aria-expanded={expanded}
                 className="mt-1 inline-flex items-center gap-1 text-[11px] text-white/50 transition-colors hover:text-white/80"
               >
                 {expanded ? (
                   <>
-                    <ChevronUp className="h-3 w-3" /> hide details
+                    <ChevronUp className="h-3 w-3" /> {t('status_banner.hide_details')}
                   </>
                 ) : (
                   <>
-                    <ChevronDown className="h-3 w-3" /> show details
+                    <ChevronDown className="h-3 w-3" /> {t('status_banner.show_details')}
                   </>
                 )}
               </button>
@@ -223,7 +226,7 @@ function ToastCard({
         <button
           onClick={() => onDismiss(toast.id)}
           className="ml-1 rounded p-1 text-white/40 transition-colors hover:bg-white/10 hover:text-white/90"
-          aria-label="Dismiss"
+          aria-label={t('settings.close')}
         >
           <X className="h-3.5 w-3.5" />
         </button>

@@ -40,6 +40,7 @@ interface SettingsPanelProps {
   onUpdateBehavior: (updates: Partial<AppSettings['behavior']>) => Promise<boolean>;
   onUpdateLlmProvider: (updates: Partial<AppSettings['llmProvider']>) => void;
   onUpdateLanguage: (lang: 'zh' | 'en') => void;
+  onRestored: () => void;
   onClose: () => void;
   defaultTab?: 'shortcuts' | 'appearance' | 'behavior' | 'llm' | 'data' | 'mcp' | 'diagnostics' | 'privacy' | 'about';
 }
@@ -55,6 +56,7 @@ export default function SettingsPanel({
   onUpdateBehavior,
   onUpdateLlmProvider,
   onUpdateLanguage,
+  onRestored,
   onClose,
   defaultTab,
 }: SettingsPanelProps) {
@@ -1237,7 +1239,7 @@ export default function SettingsPanel({
                     </button>
                   </div>
 
-                  <BackupRestore disabled={dataBusy} />
+                  <BackupRestore disabled={dataBusy} onRestored={onRestored} />
 
                   <div className="p-4 bg-black/20 rounded-lg border border-white/10 flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
                     <div>

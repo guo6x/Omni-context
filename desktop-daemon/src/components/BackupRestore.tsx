@@ -33,7 +33,7 @@ async function previewFile(file: File): Promise<Preview> {
   };
 }
 
-export default function BackupRestore({ disabled }: { disabled: boolean }) {
+export default function BackupRestore({ disabled, onRestored }: { disabled: boolean; onRestored: () => void }) {
   const { t, language } = useTranslation();
   const input = useRef<HTMLInputElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -95,6 +95,7 @@ export default function BackupRestore({ disabled }: { disabled: boolean }) {
       }
       setNotice({ text: t('toast.restore_success').replace('{mode}', t('settings.restore_' + mode))
         .replace('{count}', String(result.imported.entities)), error: false });
+      onRestored();
     } catch {
       // A lost response may follow a committed write. Never replay it.
       setNotice({ text: t('toast.restore_failed'), error: true });
