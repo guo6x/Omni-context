@@ -73,16 +73,20 @@ export default function FloatingHUD() {
     };
     window.addEventListener('storage', syncLanguage);
     let closed = false;
-    const listeners = import('@tauri-apps/api/window').then(({ appWindow, WebviewWindow }) => {
-      const update = appWindow.listen<HudPayload>('hud-update', ({ payload }) => {
+    const listeners = import('@tauri-apps/api/window').then(({ WebviewWindow }) => {
+      // Tauri v1 scopes a window listener to the sender. This WebView is
+      // the destination, but the events always originate in the main window.
+      const main = WebviewWindow.getByLabel('main');
+      if (!main || closed) return [];
+      const update = main.listen<HudPayload>('hud-update', ({ payload }) => {
         if (closed || !payload?.status || !Object.prototype.hasOwnProperty.call(statusColors, payload.status)) return;
         if (typeof payload.message !== 'string') return;
         setStatus(payload.status);
         setMessage(payload.message);
       });
-      const hide = appWindow.listen('hud-close', handleHide);
+      const hide = main.listen('hud-close', handleHide);
       void update.then(() => {
-        if (!closed) return WebviewWindow.getByLabel('main')?.emit('hud-ready');
+        if (!closed) return main.emit('hud-ready');
       }).catch(() => {});
       return [update, hide];
     });

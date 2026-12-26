@@ -23,10 +23,12 @@ INIT = """() => {
   }}));
   const state = window.fixture = {events: [], handlers: {}, visible: false, calls: [], gen:0};
   window.__TAURI_METADATA__ = {__currentWindow:{label},__windows:[{label:'main'},{label:'hud'}]};
-  state.fire = (event,payload) => {
+  state.fire = (event,payload,source=null) => {
     const handler = state.handlers[event];
     if (!handler) throw new Error('Missing fixture listener: '+event);
-    window['_'+handler]({event,id:handler,windowLabel:label,payload});
+    // Tauri 1 routes to the target WebView, then filters by the sender.
+    if (handler.source && source && handler.source !== source) return;
+    window['_'+handler.id]({event,id:handler.id,windowLabel:source,payload});
   };
   window.__TAURI_IPC__ = m => {
     let value = null, error = false;
@@ -42,7 +44,7 @@ INIT = """() => {
       }
     } else if (m.__tauriModule === 'Event') {
       if (msg.cmd === 'listen') {
-        state.handlers[msg.event] = msg.handler;
+        state.handlers[msg.event] = {id:msg.handler, source:msg.windowLabel};
         value = msg.handler;
       } else if (msg.cmd === 'emit' && msg.event.startsWith('hud-')) {
         state.events.push({target:msg.windowLabel,event:msg.event,data:msg.payload});
@@ -130,7 +132,7 @@ def main():
             page.wait_for_function("""fixture.events.some(e=>e.event==='hud-update' &&
               e.target==='hud' && e.data.status==='warning' && e.data.message==='捕获已暂停')""")
             verify('messages addressed to the actual HUD window', ['show'])
-            page.evaluate("fixture.visible=false;fixture.fire('hud-hidden')")
+            page.evaluate("fixture.visible=false;fixture.fire('hud-hidden',null,'hud')")
             expect(button).to_have_attribute('aria-pressed','false')
             verify('closing the HUD resets the main control', ['show'])
 
@@ -157,7 +159,8 @@ def main():
             for language, copy, label in [('zh','捕获已暂停','注意'),('en','Capture paused','Warning')]:
                 page.goto(URL+'?window=hud&lang='+language,wait_until='domcontentloaded')
                 page.wait_for_function("fixture.handlers['hud-update']")
-                page.evaluate("m=>fixture.fire('hud-update',{status:'warning',message:m})",copy)
+                assert page.evaluate("fixture.handlers['hud-update'].source") == 'main', 'updates originate in main'
+                page.evaluate("m=>fixture.fire('hud-update',{status:'warning',message:m},'main')",copy)
                 expect(page.get_by_text(copy,exact=True)).to_be_visible()
                 expect(page.get_by_text(label,exact=True)).to_be_visible()
                 button = page.get_by_role('button')
