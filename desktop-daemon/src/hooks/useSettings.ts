@@ -304,6 +304,13 @@ function readSettingsFromStorage(persisted = localStorage.getItem('omnicontext-s
   return merged;
 }
 
+// Keep the stored snapshot for recovery and transaction checks. Only present
+// capture as enabled after the running native process acknowledged it.
+function visibleSettings(value: AppSettings): AppSettings {
+  if (!isTauriRuntime() || value.behavior.capturePaused || getCapturePolicySynchronizer().isActive()) return value;
+  return { ...value, behavior: { ...value.behavior, capturePaused: true } };
+}
+
 
 
 export async function syncLlmToBrainServer(llmProvider: { apiUrl: string; apiKey: string; model: string }) {
@@ -330,7 +337,7 @@ export function useSettings() {
     void enqueueCapturePolicySync();
     try {
       const loadedSettings = readSettingsFromStorage();
-      setSettings(loadedSettings);
+      setSettings(visibleSettings(loadedSettings));
       if (loadedSettings.behavior.closeAction) {
         safeInvoke('set_close_behavior', { behavior: loadedSettings.behavior.closeAction }).catch(() => {});
       }
@@ -372,7 +379,7 @@ export function useSettings() {
       const synchronized = await enqueueCapturePolicySync();
       if (!active || !synchronized) return;
       try {
-        setSettings(readSettingsFromStorage());
+        setSettings(visibleSettings(readSettingsFromStorage()));
       } catch (error) {
         console.warn('同步其他窗口的设置失败:', error);
       }
@@ -434,9 +441,9 @@ export function useSettings() {
               isNativeRuntime: nativeRuntime,
               nativePolicyAlreadyInvalidated: capturePolicyUpdate && nativeRuntime,
               invalidateCapturePolicy: invalidatePolicy,
-              syncCapturePolicy: async () => {
+              syncCapturePolicy: async (expectedSettings) => {
                 try {
-                  await syncLatestPolicy();
+                  await syncLatestPolicy(expectedSettings);
                   if (localStorage.getItem(CAPTURE_RECOVERY)) localStorage.removeItem(CAPTURE_RECOVERY);
                   publishCapturePolicySyncResult(null);
                 } catch (error) {
@@ -453,13 +460,13 @@ export function useSettings() {
       const result = await persist();
 
       if (!result.ok) {
-        if (result.settings) setSettings(result.settings);
+        if (result.settings) setSettings(visibleSettings(result.settings));
         const policySyncError = capturePolicySyncErrorFromSave(capturePolicyUpdate, result);
         if (policySyncError !== null) publishCapturePolicySyncResult(policySyncError);
         return false;
       }
 
-      setSettings(result.settings);
+      setSettings(visibleSettings(result.settings));
       const themeId = result.settings.appearance.theme;
       import('@tauri-apps/api/event').then(({ emit }) => {
         emit('theme-changed', { themeId }).catch(() => {});
@@ -506,9 +513,13 @@ export function useSettings() {
   // 更新行为设置
   const updateBehavior = useCallback(async (updates: Partial<AppSettings['behavior']>) => {
     const capturePolicyUpdate = updates.capturePaused !== undefined || updates.captureBlocklist !== undefined;
+    // Saving exclusions cannot enable an earlier session's stored preference.
+    // Take the current grant before the transaction invalidates it.
+    const keepPaused = updates.captureBlocklist !== undefined && updates.capturePaused === undefined
+      && isTauriRuntime() && !getCapturePolicySynchronizer().isActive();
     const save = () => saveSettings((current) => ({
       ...current,
-      behavior: { ...current.behavior, ...updates },
+      behavior: { ...current.behavior, ...updates, ...(keepPaused ? { capturePaused: true } : {}) },
     }), capturePolicyUpdate);
     const saved = capturePolicyUpdate ? await withCapturePolicySyncActivity(save) : await save();
     if (!saved) return false;

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T16:53:29.256Z",
+  "generatedAt": "2026-12-26T19:21:03.858Z",
   "files": {
     "package.json": "f00feadac9e444cb7d773647e9daacfcbf413d02bee19ecb192ee7347c58be71",
     "next.config.js": "36d83548dafb510e0b1934e337566ed9bc946613e1fa5699e3639389d5027f6a",
@@ -15,7 +15,7 @@
     "src-tauri/tauri.acceptance.conf.json": "9373d505037ff5d4722af21ce96e57c7cccb10eda763a85d994cc8fdd175d8c1",
     "src-tauri/tauri.ci.conf.json": "f1754a45111c2870d849882b3a0aaeef2a88a17e5259848accc2d6ffc23a4228",
     "src-tauri/src/brain_server.rs": "d1a8c0ce7d9a3fcf858c999b0b8decaffb8fb7e232eb19c5bc6473d3563a32ea",
-    "src-tauri/src/capture_policy.rs": "d2a37ace4ca5fcb8838ba252f3cdd5b4eccf0bf1a06977ac2e05505a5e359d96",
+    "src-tauri/src/capture_policy.rs": "dec6fe77a3ae6e02bcc94727df2b678679b49ac3fdc8a9443dafaa233379d014",
     "src-tauri/src/clipboard.rs": "bc2789a007ef7c15a21d391743a4aecb81a3af93f50c59d44ebfa716635e0777",
     "src-tauri/src/commands.rs": "a9f012821af235422ad9bdffb23d1cbd83faea97e93438c8fa67a28753e30439",
     "src-tauri/src/hardware.rs": "26f70b6837f2f715657f89a16f9baf0baab2f8f84d5cb0f2f5a698ab4dce5239",

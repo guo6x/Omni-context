@@ -23,7 +23,7 @@ export interface PersistSettingsOptions<T> {
   /** The caller has already revoked native capture before entering its lock. */
   nativePolicyAlreadyInvalidated?: boolean;
   invalidateCapturePolicy: () => Promise<void>;
-  syncCapturePolicy: () => Promise<void>;
+  syncCapturePolicy: (expectedSettings: string) => Promise<void>;
 }
 
 /** Revoke first so a failed cross-window lock cannot leave stale capture access active. */
@@ -123,7 +123,7 @@ export async function persistSettingsWhileLocked<T extends { behavior: { capture
   }
 
   try {
-    await syncCapturePolicy();
+    await syncCapturePolicy(nextRaw);
   } catch (error) {
     let recoveryError: unknown;
     try {
@@ -146,12 +146,12 @@ export async function persistSettingsWhileLocked<T extends { behavior: { capture
 
   try {
     const persisted = storage.getItem(storageKey);
-    // If a non-cooperating writer changed the record during native IPC, make
-    // one last publication of the current value before exposing it in the UI.
-    if (persisted !== nextRaw && hasCapturePolicyChanged(nextRaw, persisted ?? '', options.defaults)) {
-      await syncCapturePolicy();
+    // A different writer has no authority to turn this save into consent.
+    // Revoke and require a new confirmation if the committed policy drifted.
+    if (persisted === null || (persisted !== nextRaw && hasCapturePolicyChanged(nextRaw, persisted, options.defaults))) {
+      throw new Error('Capture settings changed while waiting for confirmation');
     }
-    return { ok: true, settings: currentFromStorage(storage.getItem(storageKey)) };
+    return { ok: true, settings: currentFromStorage(persisted) };
   } catch (error) {
     if (policyChanged) {
       try {

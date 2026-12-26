@@ -144,14 +144,22 @@ export function createCapturePolicySynchronizer(options: CapturePolicySyncOption
     }
   };
 
-  const syncLatestPersistedPolicy = async (explicitConfirmation = false) => {
+  const syncLatestPersistedPolicy = async (explicitConfirmation = false, expectedSettings?: string) => {
     // Each native confirmation is bound to the revocation generation that
     // preceded it. Timed-out IPC is not cancellable; the generation prevents a
     // late, stale sync from re-enabling capture after a newer pause/blocklist.
     const expectedGeneration = await invalidateNativePolicy(false);
     let policy: CapturePolicySnapshot;
     try {
-      policy = readCapturePolicy(options.readPersistedSettings(), options.defaults);
+      const persisted = options.readPersistedSettings();
+      if (expectedSettings !== undefined && (persisted === null ||
+          (persisted !== expectedSettings && hasCapturePolicyChanged(expectedSettings, persisted, options.defaults)))) {
+        throw new Error('Capture settings changed before confirmation');
+      }
+      policy = readCapturePolicy(persisted, options.defaults);
+      // The persisted list is reusable. A previous session's authorization
+      // is not. Initial load and storage events must publish a paused policy.
+      if (!explicitConfirmation) policy.capturePaused = true;
     } catch (error) {
       // A transient storage failure can disappear after relaunch. Persist the
       // native recovery latch so the previous permissive snapshot is not
@@ -196,6 +204,11 @@ export function createCapturePolicySynchronizer(options: CapturePolicySyncOption
 
   return {
     sync,
+    // Used when hydrating settings or reconciling another WebView. The
+    // stored active bit records an earlier preference, never session consent.
+    isActive(): boolean {
+      return !!confirmed && !confirmed.policy.capturePaused;
+    },
     // An action may proceed only with the exact last native acknowledgement
     // and the same active policy still present in durable settings.
     canConfirm(generation: number): boolean {
@@ -215,11 +228,11 @@ export function createCapturePolicySynchronizer(options: CapturePolicySyncOption
     },
     /** Run a settings read/write and any policy publication as one cross-window transaction. */
     withExclusive<T>(operation: (
-      syncLatestPolicy: () => Promise<void>,
+      syncLatestPolicy: (expectedSettings: string) => Promise<void>,
       invalidatePolicy: () => Promise<void>,
     ) => Promise<T>): Promise<T> {
       return runExclusive(() => operation(
-        () => syncLatestPersistedPolicy(true),
+        (expectedSettings) => syncLatestPersistedPolicy(true, expectedSettings),
         async () => { await invalidateNativePolicy(true); },
       ));
     },

@@ -323,6 +323,11 @@ impl PolicyRuntime {
                     .to_string(),
             );
         }
+        // A stored preference is never a new grant. Only an explicit user
+        // action in the current session can enable screen or clipboard reads.
+        if !capture_paused && !explicit_confirmation {
+            return Err("capture requires an explicit grant for this session".to_string());
+        }
         self.store.set(capture_paused, capture_blocklist)?;
         if explicit_confirmation {
             if let Some(path) = self.revocation_latch.as_deref() {
@@ -432,6 +437,34 @@ impl PolicyRuntime {
     ) -> Result<CaptureAuthorization, String> {
         let state = self.state.load(Ordering::SeqCst);
         let policy = self.current()?;
+        #[cfg(windows)]
+        if foreground.is_err()
+            && crate::low_resource_evaluation_enabled(
+                std::env::var("OMNI_EVALUATION_MODE").ok().as_deref(),
+            )
+        {
+            // Evaluate exclusions against this process's own hidden main HWND
+            // without inspecting a user's foreground. The result can only
+            // explain a denial. A non-match still falls through to the original
+            // unknown-foreground rejection and can never authorize a read.
+            if let Some(hwnd) = MAIN_WINDOW.get().and_then(|window| window.hwnd().ok()) {
+                let owned = windows::Win32::Foundation::HWND(hwnd.0);
+                let mut pid = 0;
+                // SAFETY: Win32 validates the handle and writes to a local u32.
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                        owned,
+                        Some(&mut pid),
+                    );
+                }
+                if pid == std::process::id() {
+                    authorize(
+                        Ok(policy.clone()),
+                        crate::commands::inspect_window(|| owned),
+                    )?;
+                }
+            }
+        }
         let foreground = foreground.map_err(|_| {
             "foreground application could not be verified; capture denied".to_string()
         })?;
@@ -908,7 +941,7 @@ mod tests {
     async fn confirm_policy(runtime: &PolicyRuntime, paused: bool, blocklist: Vec<String>) {
         let generation = runtime.invalidate(false).await.unwrap();
         runtime
-            .set(generation, paused, blocklist, false)
+            .set(generation, paused, blocklist, !paused)
             .await
             .unwrap();
     }
@@ -1169,11 +1202,11 @@ mod tests {
         let latch = test_dir.join("capture-policy-revoked");
         let first_runtime = PolicyRuntime::with_revocation_latch(latch.clone());
 
-        // Existing persisted settings permitted capture; a privacy update
+        // The user enabled capture for this session. A privacy update
         // revokes native access before the WebView attempts its local write.
         let generation = first_runtime.invalidate(false).await.unwrap();
         first_runtime
-            .set(generation, false, vec![], false)
+            .set(generation, false, vec![], true)
             .await
             .unwrap();
         let failed_save_generation = first_runtime.invalidate(true).await.unwrap();
@@ -1759,6 +1792,35 @@ mod tests {
         assert!(runtime.current().unwrap().capture_paused);
         assert!(!revocation_latch_present(&latch).unwrap());
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn normal_restart_and_reload_never_restore_a_previous_grant() {
+        let runtime = PolicyRuntime::default();
+        confirm_policy(&runtime, false, vec!["Bank".into()]).await;
+        assert!(!runtime.current().unwrap().capture_paused);
+        for current in [&runtime, &PolicyRuntime::default()] {
+            let startup = current.invalidate(false).await.unwrap();
+            let stale = current
+                .set(startup, false, vec!["Bank".into()], false)
+                .await;
+            assert!(stale.unwrap_err().contains("explicit grant"));
+            assert!(current.current().is_err());
+            current
+                .set(startup, true, vec!["Bank".into()], false)
+                .await
+                .unwrap();
+            assert!(current.current().unwrap().capture_paused);
+            let grant = current.invalidate(true).await.unwrap();
+            current
+                .set(grant, false, vec!["Bank".into()], true)
+                .await
+                .unwrap();
+            assert!(!current.current().unwrap().capture_paused);
+            assert!(current
+                .authorize_foreground(foreground("test.exe", "Bank"))
+                .is_err());
+        }
     }
 
     #[tokio::test]
