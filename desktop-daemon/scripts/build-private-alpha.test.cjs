@@ -33,3 +33,24 @@ test('an unrecognized test file is preserved and stops packaging', t => {
   assert.throws(() => excludeTestCertificates(staging), /Unexpected/);
   assert.equal(fs.readFileSync(fixture, 'utf8'), 'synthetic altered fixture');
 });
+
+test('private uninstall wording distinguishes settings from retained memories in both languages', () => {
+  const here = path.join(__dirname, '../src-tauri');
+  const config = require('../src-tauri/tauri.acceptance.conf.json');
+  const { nsis } = config.tauri.bundle.windows;
+  assert.equal(config.tauri.bundle.identifier, 'com.omni-context.alpha');
+  assert.equal(nsis.installMode, 'currentUser');
+  assert.deepEqual(nsis.languages, ['SimpChinese', 'English']);
+  const keys = nsis.languages.map(lang => {
+    const input = fs.readFileSync(path.join(here, nsis.customLanguageFiles[lang]), 'utf8');
+    assert.equal(input.charCodeAt(0), 0xfeff); // NSIS reads these UTF-8 includes directly.
+    const lines = input.split(/\r?\n/).filter(s => s.startsWith('LangString '));
+    assert.ok(lines.every(line => line.split(' ')[2] === '${LANG_' + lang.toUpperCase() + '}'));
+    const messages = Object.fromEntries(lines.map(s => [s.split(' ')[1], s.split('"')[1]]));
+    assert.equal(lines.length, Object.keys(messages).length);
+    assert.match(messages.deleteAppData, lang === 'English' ? /settings.*Keep memories and logs/ : /设置.*保留记忆与日志/);
+    assert.match(messages.appRunningOkKill, lang === 'English' ? /Cancel.*Unsaved/ : /取消.*未保存/);
+    return Object.keys(messages).sort();
+  });
+  assert.deepEqual(keys[0], keys[1]);
+});

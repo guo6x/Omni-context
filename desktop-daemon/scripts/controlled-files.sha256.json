@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T19:21:03.858Z",
+  "generatedAt": "2026-12-26T22:08:33.182Z",
   "files": {
     "package.json": "f00feadac9e444cb7d773647e9daacfcbf413d02bee19ecb192ee7347c58be71",
     "next.config.js": "36d83548dafb510e0b1934e337566ed9bc946613e1fa5699e3639389d5027f6a",
@@ -12,7 +12,9 @@
     "src-tauri/build.rs": "7168c36b13189b57efe81852e181b3ac42bdd992465fee3791bff0dac0edff05",
     "src-tauri/tauri.conf.json": "b450a65f6ef8bb3afcbac6409f7a4099cc13b344fbc239ad4893d45d51689e05",
     "src-tauri/tauri.prod.conf.json": "2df5066bb0e18fb89a6f00aea7dc237edd5679a20323f9f4d0389b6a5c20ccc0",
-    "src-tauri/tauri.acceptance.conf.json": "9373d505037ff5d4722af21ce96e57c7cccb10eda763a85d994cc8fdd175d8c1",
+    "src-tauri/tauri.acceptance.conf.json": "8d372c80b7214ee2a7af9d095016387388f8135218990677c722466613f20627",
+    "src-tauri/nsis/SimpChinese.nsh": "35271d515e496812557e0952658d0b4b2bcaac57b55e63ed11a5b8a40bb24069",
+    "src-tauri/nsis/English.nsh": "b8321459acff720c76fbe090765b526ff3f2c33def5e5334742cff673f30926b",
     "src-tauri/tauri.ci.conf.json": "f1754a45111c2870d849882b3a0aaeef2a88a17e5259848accc2d6ffc23a4228",
     "src-tauri/src/brain_server.rs": "d1a8c0ce7d9a3fcf858c999b0b8decaffb8fb7e232eb19c5bc6473d3563a32ea",
     "src-tauri/src/capture_policy.rs": "dec6fe77a3ae6e02bcc94727df2b678679b49ac3fdc8a9443dafaa233379d014",

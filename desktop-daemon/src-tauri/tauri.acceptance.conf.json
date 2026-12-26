@@ -20,6 +20,10 @@
           "installMode": "currentUser",
           "compression": "zlib",
           "languages": ["SimpChinese", "English"],
+          "customLanguageFiles": {
+            "SimpChinese": "nsis/SimpChinese.nsh",
+            "English": "nsis/English.nsh"
+          },
           "displayLanguageSelector": false
         }
       }
