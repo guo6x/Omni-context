@@ -1,8 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback } from "react";
-import { Activity, Database, Zap, X, AlertTriangle, CheckCircle2, Loader2 } from "lucide-react";
-import { clsx } from "clsx";
+import { Activity, X, AlertTriangle, CheckCircle2, Loader2 } from "lucide-react";
 import { useTranslation } from "@/hooks/useTranslation";
 import { useTheme } from "@/hooks/useTheme";
 
@@ -28,77 +27,73 @@ const statusColors: Record<HudStatus, { glow: string; text: string; bg: string }
  * alwaysOnTop + skipTaskbar，所以主窗口最小化后这块还在。
  */
 export default function FloatingHUD() {
-  const { t } = useTranslation();
+  const { t, setLanguage } = useTranslation();
   const { themeId, currentTheme } = useTheme();
   const [status, setStatus] = useState<HudStatus>("listening");
-  const [message, setMessage] = useState<string>(t('hud.waiting'));
-  const [visible, setVisible] = useState(false);
+  const [message, setMessage] = useState('');
 
   // 让窗口本身和 body 都透明
   useEffect(() => {
     const prevBody = document.body.style.background;
     const prevHtml = document.documentElement.style.background;
+    const prevOverflow = document.body.style.overflow;
     document.body.style.background = "transparent";
     document.documentElement.style.background = "transparent";
     document.body.style.overflow = "hidden";
     return () => {
       document.body.style.background = prevBody;
       document.documentElement.style.background = prevHtml;
+      document.body.style.overflow = prevOverflow;
     };
   }, []);
 
   // 拖拽 HUD 窗口
   const handleDragStart = useCallback(async (e: React.MouseEvent) => {
     const target = e.target as HTMLElement;
-    if (target.closest('button')) return;
+    if (e.button !== 0 || target.closest('button')) return;
     try {
       const { appWindow } = await import("@tauri-apps/api/window");
       await appWindow.startDragging();
     } catch {}
   }, []);
 
-  useEffect(() => {
-    let unlistenUpdate: (() => void) | undefined;
-    let unlistenClose: (() => void) | undefined;
+  const handleHide = useCallback(async () => {
+    try {
+      const { appWindow, WebviewWindow } = await import("@tauri-apps/api/window");
+      await appWindow.hide();
+      await WebviewWindow.getByLabel('main')?.emit('hud-hidden');
+    } catch { /* The native window may already have closed. */ }
+  }, []);
 
-    (async () => {
-      try {
-        const { appWindow } = await import("@tauri-apps/api/window");
-        unlistenUpdate = await appWindow.listen<HudPayload>("hud-update", (event) => {
-          if (event.payload.status) setStatus(event.payload.status);
-          if (event.payload.message !== undefined) setMessage(event.payload.message);
-          setVisible(true);
-        });
-        unlistenClose = await appWindow.listen("hud-close", async () => {
-          setVisible(false);
-          setTimeout(async () => {
-            await appWindow.hide();
-          }, 200);
-        });
-      } catch (e) {
-        console.warn("[FloatingHUD] tauri event listen failed", e);
+  useEffect(() => {
+    const syncLanguage = (event: StorageEvent) => {
+      if (event.key === 'omnicontext_language' && (event.newValue === 'en' || event.newValue === 'zh')) {
+        setLanguage(event.newValue);
       }
-    })();
-
-    return () => {
-      unlistenUpdate?.();
-      unlistenClose?.();
     };
-  }, []);
-
-  useEffect(() => {
-    setVisible(true);
-  }, []);
-
-  const handleHide = async () => {
-    setVisible(false);
-    setTimeout(async () => {
-      try {
-        const { appWindow } = await import("@tauri-apps/api/window");
-        await appWindow.hide();
-      } catch {}
-    }, 200);
-  };
+    window.addEventListener('storage', syncLanguage);
+    let closed = false;
+    const listeners = import('@tauri-apps/api/window').then(({ appWindow, WebviewWindow }) => {
+      const update = appWindow.listen<HudPayload>('hud-update', ({ payload }) => {
+        if (closed || !payload?.status || !Object.prototype.hasOwnProperty.call(statusColors, payload.status)) return;
+        if (typeof payload.message !== 'string') return;
+        setStatus(payload.status);
+        setMessage(payload.message);
+      });
+      const hide = appWindow.listen('hud-close', handleHide);
+      void update.then(() => {
+        if (!closed) return WebviewWindow.getByLabel('main')?.emit('hud-ready');
+      }).catch(() => {});
+      return [update, hide];
+    });
+    return () => {
+      closed = true;
+      window.removeEventListener('storage', syncLanguage);
+      void listeners.then(items => {
+        for (const item of items) item.then(f => f()).catch(() => {});
+      });
+    };
+  }, [handleHide, setLanguage]);
 
   const colors = statusColors[status];
 
@@ -113,16 +108,9 @@ export default function FloatingHUD() {
   return (
     <div
       className="w-screen h-screen flex items-center justify-center bg-transparent select-none"
-      data-tauri-drag-region
-      onMouseDown={handleDragStart}
     >
       <div
-        data-tauri-drag-region
-        onMouseDown={handleDragStart}
-        className={clsx(
-          "relative w-[360px] overflow-hidden rounded-2xl p-5 transition-all duration-300",
-          visible ? "opacity-100 scale-100" : "opacity-0 scale-95"
-        )}
+        className="relative w-[360px] max-h-full overflow-hidden rounded-2xl px-5 py-3"
         style={{
           background: "rgba(15,15,20,0.92)",
           backdropFilter: "blur(20px) saturate(1.4)",
@@ -151,11 +139,10 @@ export default function FloatingHUD() {
 
         {/* Header */}
         <div
-          className="flex items-center justify-between mb-3"
-          data-tauri-drag-region
+          className="flex cursor-move items-center justify-between mb-2"
           onMouseDown={handleDragStart}
         >
-          <div className="flex items-center gap-2.5" data-tauri-drag-region onMouseDown={handleDragStart}>
+          <div className="flex items-center gap-2.5">
             {statusIcon[status]}
             <h3
               className="text-[13px] font-bold tracking-[0.15em] uppercase bg-clip-text text-transparent"
@@ -171,35 +158,38 @@ export default function FloatingHUD() {
           </div>
           <button
             onClick={handleHide}
-            className="text-gray-500 hover:text-gray-300 transition-colors p-0.5"
+            type="button"
+            className="grid h-8 w-8 cursor-pointer place-items-center rounded-lg text-gray-300 hover:bg-white/10 hover:text-white focus-visible:ring-2"
+            aria-label={t('header.hide_hud')}
             title={t('header.hide_hud')}
           >
-            <X className="w-3 h-3" />
+            <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Message */}
         <div
-          className="text-sm leading-relaxed rounded-lg px-3 py-3 border transition-colors duration-300 break-words"
+          role="status"
+          className="text-sm leading-5 rounded-lg px-3 py-2.5 border transition-colors duration-300 break-words"
           style={{
             color: "rgba(226,232,240,0.9)",
             background: colors.bg,
             borderColor: `${colors.text}20`,
           }}
         >
-          {message}
+          {message || t('hud.waiting')}
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between mt-2.5 text-[10px]">
-          <span style={{ color: "rgba(148,163,184,0.6)" }}>{t('hud.drag_hint')}</span>
+        <div className="flex items-center justify-between mt-2.5 text-xs">
+          <span className="text-slate-400">{t('hud.drag_hint')}</span>
           <div className="flex items-center gap-1.5">
             <div
               className="w-1.5 h-1.5 rounded-full"
               style={{ backgroundColor: colors.text }}
             />
-            <span className="font-mono uppercase tracking-wider" style={{ color: colors.text }}>
-              {status}
+            <span className="font-medium" style={{ color: colors.text }}>
+              {t('hud.' + status)}
             </span>
           </div>
         </div>

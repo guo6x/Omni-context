@@ -66,36 +66,91 @@ async function tauriMinimize() {
   }
 }
 
-// 给悬浮 HUD 窗口推送状态。在非 Tauri 环境无副作用。
-async function pushFloatingHUD(status: string, message: string) {
-  if (typeof window === 'undefined') return;
-  try {
-    const { appWindow } = await import('@tauri-apps/api/window');
-    // emit 默认广播到所有窗口，HUD 窗口监听 `hud-update`
-    await appWindow.emit('hud-update', { status, message });
-  } catch {}
-}
+type HudStatus = 'listening' | 'processing' | 'success' | 'warning' | 'error';
+type HudMode = 'hidden' | 'manual' | 'temporary';
 
-// 切换悬浮 HUD 窗口显示
-async function toggleFloatingHUD(forceShow?: boolean) {
-  if (typeof window === 'undefined') return null;
-  try {
-    const { WebviewWindow } = await import('@tauri-apps/api/window');
-    const hudWin = WebviewWindow.getByLabel('hud');
-    if (!hudWin) return null;
-    const isVisible = await hudWin.isVisible();
-    const shouldShow = forceShow !== undefined ? forceShow : !isVisible;
-    if (shouldShow) {
-      await hudWin.show();
-      // alwaysOnTop 已配置；不抢焦点，让主窗口保留 keyboard focus
-    } else {
-      await hudWin.hide();
+// Main owns visibility. Content changes must never open a window on their own.
+function useFloatingHUD(auto: boolean, pinnedOnStart: boolean) {
+  const [visible, setVisible] = useState(false);
+  const mode = useRef<HudMode>('hidden');
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const queue = useRef(Promise.resolve());
+  const revision = useRef(0);
+  const notice = useRef<{ status: HudStatus; message: string } | null>(null);
+
+  const publish = useCallback(async () => {
+    if (typeof (window as any).__TAURI_IPC__ !== 'function') return;
+    try {
+      const { WebviewWindow } = await import('@tauri-apps/api/window');
+      // appWindow.emit targets the main window, not its sibling.
+      if (notice.current) await WebviewWindow.getByLabel('hud')?.emit('hud-update', notice.current);
+    } catch { /* The main window still presents privacy failures. */ }
+  }, []);
+  const update = useCallback((status: HudStatus, message: string) => {
+    notice.current = { status, message };
+    void publish();
+  }, [publish]);
+
+  const setMode = useCallback((next: HudMode) => {
+    if (timer.current) clearTimeout(timer.current);
+    mode.current = next;
+    // Serialize native calls. A late completion cannot replace a newer choice.
+    queue.current = queue.current.then(async () => {
+      if (mode.current !== next) return;
+      const { WebviewWindow } = await import('@tauri-apps/api/window');
+      const hud = WebviewWindow.getByLabel('hud');
+      if (!hud) throw new Error('HUD unavailable');
+      const shown = await hud.isVisible();
+      if (mode.current !== next) return;
+      if (next === 'hidden') {
+        if (shown) await hud.hide();
+      } else if (!shown) {
+        await publish();
+        if (mode.current !== next) return;
+        await hud.show();
+      }
+      if (mode.current === next) setVisible(next !== 'hidden');
+    }).catch(() => {
+      if (mode.current === next) mode.current = visible ? 'manual' : 'hidden';
+    });
+  }, [publish, visible]);
+
+  const toggle = () => {
+    revision.current++;
+    setMode(mode.current === 'hidden' ? 'manual' : 'hidden');
+  };
+  const briefly = (duration: number) => {
+    if (!auto || mode.current === 'manual') return;
+    setMode('temporary');
+    timer.current = setTimeout(() => {
+      if (mode.current === 'temporary') setMode('hidden');
+    }, duration);
+  };
+  const opened = useRef(false);
+  useEffect(() => {
+    if (!auto && mode.current === 'temporary') setMode('hidden');
+    if (pinnedOnStart && !opened.current) {
+      opened.current = true;
+      setMode('manual');
     }
-    return shouldShow;
-  } catch (e) {
-    console.warn('floating HUD 控制失败', e);
-    return null;
-  }
+  }, [auto, pinnedOnStart, setMode]);
+
+  useEffect(() => {
+    if (typeof (window as any).__TAURI_IPC__ !== 'function') return;
+    const ready = listen('hud-ready', publish);
+    const hidden = listen('hud-hidden', () => {
+      revision.current++;
+      if (timer.current) clearTimeout(timer.current);
+      mode.current = 'hidden';
+      setVisible(false);
+    });
+    return () => {
+      if (timer.current) clearTimeout(timer.current);
+      for (const subscription of [ready, hidden]) subscription.then(f => f()).catch(() => {});
+    };
+  }, [publish]);
+
+  return { visible, toggle, update, briefly, revision };
 }
 
 function isHudWindowSync(): boolean {
@@ -121,8 +176,6 @@ function MainApp() {
   // 首页「记忆亮点」：page 层轻量轮询未读洞见，让主动浮现被看见（铃铛藏在更多菜单里）
   const [insightHighlights, setInsightHighlights] = useState<Array<{ id: string; title: string; content: string }>>([]);
   const [insightsHidden, setInsightsHidden] = useState(false);
-  const [hudMessage, setHudMessage] = useState("");
-  const [hudStatus, setHudStatus] = useState<"listening" | "processing" | "success" | "warning" | "error">("listening");
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [entities, setEntities] = useState<Entity[]>([]);
   const [relationships, setRelationships] = useState<Relationship[]>([]);
@@ -188,16 +241,16 @@ function MainApp() {
   const { status, hasConnectedOnce, addLog, triggerPrecipitate, triggerDecision, triggerReset, refreshTrigger } = useOmniContext();
   const { t, language, setLanguage } = useTranslation();
   const toast = useToast();
-  const policySyncHudPreviousRef = useRef<{ status: typeof hudStatus; message: string } | null>(null);
+  const hud = useFloatingHUD(settings.behavior.autoHUD, settings.behavior.defaultFloatingHUD);
+  const lastHud = useRef(hud);
+  lastHud.current = hud;
+  const hudRevision = hud.revision;
 
-  // Keep an already-open floating HUD consistent with the main-window
-  // fail-closed state. The main banner remains the durable recovery surface;
-  // this broadcast only updates HUD content and never forces a window to show.
+  // Privacy changes invalidate pending feedback. A recovery must reflect the
+  // current permission, never a success from an earlier operation.
   useEffect(() => {
+    hudRevision.current++;
     if (capturePolicySyncError) {
-      if (!policySyncHudPreviousRef.current) {
-        policySyncHudPreviousRef.current = { status: hudStatus, message: hudMessage };
-      }
       const revocationUnconfirmed = capturePolicySyncError.includes('无法确认原生捕获已停止');
       const message = revocationUnconfirmed
         ? language === 'zh'
@@ -210,21 +263,17 @@ function MainApp() {
         : language === 'zh'
           ? '捕获保持拒绝，直到隐私策略同步成功。'
           : 'Capture remains blocked until the privacy policy synchronization succeeds.';
-      setHudStatus('error');
-      setHudMessage(message);
-      void pushFloatingHUD('error', message);
-      return;
+      hud.update('error', message);
+    } else {
+      hud.update(captureState === 'paused' ? 'warning' : 'listening', t('header.capture_' + captureState));
     }
+  }, [capturePolicySyncError, capturePolicyNeedsSafeRecovery, captureState, hud.update, hudRevision, language, t]);
 
-    // A successful retry clears the warning. Restore whatever the HUD was
-    // showing before the policy failure instead of leaving a stale error.
-    const previous = policySyncHudPreviousRef.current;
-    if (!previous) return;
-    policySyncHudPreviousRef.current = null;
-    setHudStatus(previous.status);
-    setHudMessage(previous.message);
-    void pushFloatingHUD(previous.status, previous.message || t('hud.welcome'));
-  }, [capturePolicySyncError, hudMessage, hudStatus, language, t]);
+  const notifyHud = (revision: number, status: HudStatus, message: string, duration = 3000) => {
+    if (revision !== hudRevision.current || capturePolicySyncError || capturePolicySyncPending) return;
+    lastHud.current.update(status, message);
+    lastHud.current.briefly(duration);
+  };
 
   const [settingsTab, setSettingsTab] = useState<'shortcuts' | 'appearance' | 'behavior' | 'llm' | 'data' | 'mcp' | 'diagnostics' | 'privacy' | 'about'>('shortcuts');
   const [showWizardForce, setShowWizardForce] = useState(false);
@@ -545,18 +594,9 @@ function MainApp() {
             case 'reset':
               handleReset();
               break;
-            case 'toggleHUD': {
-              (async () => {
-                const nextHud = await toggleFloatingHUD();
-                if (nextHud !== null) {
-                  setFloatingHudOn(nextHud);
-                  if (nextHud) {
-                    pushFloatingHUD(hudStatus || "listening", hudMessage || t('hud.welcome'));
-                  }
-                }
-              })();
+            case 'toggleHUD':
+              hud.toggle();
               break;
-            }
             case 'openSettings':
               setShowSettings(true);
               break;
@@ -593,21 +633,11 @@ function MainApp() {
 
     if (settings.behavior.capturePaused) {
       const paused = t('hud.capture_paused');
-      setHudMessage(paused);
-      setHudStatus("warning");
-      pushFloatingHUD("warning", paused);
-      await toggleFloatingHUD(true);
-      setFloatingHudOn(true);
+      notifyHud(hudRevision.current, 'warning', paused);
       addLog(paused, "warning");
       // 显示 toast 提醒用户抓屏已暂停，并提供打开设置的指引
       const settingsHint = t('hud.capture_paused_hint');
       toast.warning(paused, settingsHint);
-      if (settings.behavior.autoHUD) {
-        setTimeout(async () => {
-          await toggleFloatingHUD(false);
-          setFloatingHudOn(false);
-        }, 3000);
-      }
       return { ok: false, error: paused };
     }
 
@@ -616,66 +646,29 @@ function MainApp() {
 
     isPrecipitating.current = true;
 
-    const initial = t('hud.precipitate');
-    setHudMessage(initial);
-    setHudStatus("processing");
-    pushFloatingHUD("processing", initial);
-    await toggleFloatingHUD(true);
-    setFloatingHudOn(true);
-    addLog(t('shortcuts.precipitate_desc'), "info");
-
-    let finalResult: { ok: boolean; entities?: number; relationships?: number; error?: string } = { ok: false, error: 'Unknown' };
-
+    const revision = hudRevision.current;
+    // Only give feedback after Rust has finished checking the foreground.
+    addLog(t('shortcuts.precipitate_desc'), 'info');
     try {
       const result = await triggerPrecipitate();
-      finalResult = result;
-
-      if (!result.ok && /foreground|authorization|policy|paused|privacy/i.test(result.error ?? '')) {
-        const message = result.error?.includes('blocked for the foreground')
-          ? t('hud.capture_blocked')
-          : t('hud.capture_unconfirmed');
-        setHudMessage(message);
-        setHudStatus("warning");
-        pushFloatingHUD("warning", message);
-        finalResult = { ok: false, error: message };
-      } else if (result.ok && result.entities !== undefined && result.entities > 0) {
-        const done = t('hud.precipitate_success')
-          .replace('{entities}', String(result.entities))
-          .replace('{relationships}', String(result.relationships ?? 0));
-        setHudMessage(done);
-        setHudStatus("success");
-        pushFloatingHUD("success", done);
-      } else if (result.ok && result.entities === 0) {
-        const noContent = t('hud.precipitate_no_content');
-        setHudMessage(noContent);
-        setHudStatus("warning");
-        pushFloatingHUD("warning", noContent);
-      } else {
-        const errMsg = (result.error || 'Unknown error').slice(0, 80);
-        const failed = t('hud.precipitate_failed').replace('{error}', errMsg);
-        setHudMessage(failed);
-        setHudStatus("error");
-        pushFloatingHUD("error", failed);
+      if (!result.ok) {
+        const message = result.error === 'blocked' ? t('hud.capture_blocked')
+          : result.error === 'unconfirmed' ? t('hud.capture_unconfirmed') : t('hud.precipitate_failed');
+        const severity = result.error === 'failed' ? 'error' : 'warning';
+        notifyHud(revision, severity, message);
+        toast[severity](message);
+        return { ok: false, error: message };
       }
-    } catch (e) {
-      const errMsg = String(e).slice(0, 80);
-      const failed = t('hud.precipitate_failed').replace('{error}', errMsg);
-      setHudMessage(failed);
-      setHudStatus("error");
-      pushFloatingHUD("error", failed);
-      finalResult = { ok: false, error: errMsg };
+      const added = (result.entities ?? 0) > 0 || (result.relationships ?? 0) > 0;
+      const message = added ? t('hud.precipitate_success')
+        .replace('{entities}', String(result.entities))
+        .replace('{relationships}', String(result.relationships)) : t('hud.precipitate_no_content');
+      notifyHud(revision, added ? 'success' : 'warning', message);
+      if (!settings.behavior.autoHUD && !hud.visible) toast[added ? 'success' : 'info'](message);
+      return result;
+    } finally {
+      isPrecipitating.current = false;
     }
-
-    isPrecipitating.current = false;
-
-    if (settings.behavior.autoHUD) {
-      setTimeout(async () => {
-        await toggleFloatingHUD(false);
-        setFloatingHudOn(false);
-      }, 2000);
-    }
-
-    return finalResult;
   };
 
   // 全局热键：把需要"任意窗口前可按"的快捷键注册到系统，触发时跑最新的 handler
@@ -716,49 +709,10 @@ function MainApp() {
     setFocusEntityId(undefined);
 
     // 重置日志（保留前 3 条基线）
+    const revision = hudRevision.current;
     await triggerReset();
-
-    // HUD 反馈：绿字，1.5s 后强制隐藏（不论 autoHUD）
-    const done = t('hud.reset_done');
-    setHudMessage(done);
-    setHudStatus("success");
-    pushFloatingHUD("success", done);
-    await toggleFloatingHUD(true);
-    setFloatingHudOn(true);
-
-    setTimeout(async () => {
-      await toggleFloatingHUD(false);
-      setFloatingHudOn(false);
-    }, 1500);
+    notifyHud(revision, 'success', t('hud.reset_done'), 1800);
   };
-
-  // 悬浮 HUD 当前显示状态（用于按钮高亮）
-  const [floatingHudOn, setFloatingHudOn] = useState(false);
-  const handleToggleFloatingHUD = useCallback(async () => {
-    const next = await toggleFloatingHUD();
-    if (next !== null) {
-      setFloatingHudOn(next);
-      if (next) {
-        // 显示后推一次当前状态
-        pushFloatingHUD(hudStatus, hudMessage || t('hud.welcome'));
-      }
-    }
-  }, [hudStatus, hudMessage, t]);
-
-  // 若用户在设置里开启了「默认弹出悬浮 HUD」，启动后自动显示一次
-  const floatingHudAutoShown = useState(() => ({ done: false }))[0];
-  useEffect(() => {
-    if (floatingHudAutoShown.done) return;
-    if (!settings.behavior.defaultFloatingHUD) return;
-    floatingHudAutoShown.done = true;
-    (async () => {
-      const next = await toggleFloatingHUD(true);
-      if (next) {
-        setFloatingHudOn(true);
-        pushFloatingHUD("listening", t('hud.welcome'));
-      }
-    })();
-  }, [settings.behavior.defaultFloatingHUD, floatingHudAutoShown, t]);
 
   const [showMoreMenu, setShowMoreMenu] = useState(false);
 
@@ -824,14 +778,15 @@ function MainApp() {
             <span className="hidden lg:inline">{t('header.upload')}</span>
           </button>
           <button
-            onClick={handleToggleFloatingHUD}
+            onClick={hud.toggle}
+            aria-pressed={hud.visible}
             className={`p-2 rounded-lg transition-colors ${
-              floatingHudOn
+              hud.visible
                 ? 'text-cyan-300 bg-cyan-900/30 border border-cyan-700/40'
                 : 'text-gray-400 hover:text-white hover:bg-white/5'
             }`}
-            title={floatingHudOn ? t('header.hide_hud') : t('header.show_hud')}
-            aria-label={floatingHudOn ? t('header.hide_hud') : t('header.show_hud')}
+            title={hud.visible ? t('header.hide_hud') : t('header.show_hud')}
+            aria-label={hud.visible ? t('header.hide_hud') : t('header.show_hud')}
           >
             <PictureInPicture2 className="w-4 h-4" />
           </button>

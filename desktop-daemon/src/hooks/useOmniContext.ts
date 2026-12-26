@@ -97,6 +97,9 @@ export function useOmniContext() {
       // The loopback endpoint returns numeric database deltas, not arrays.
       // Only counts cross the WebView boundary, never clipboard or image data.
       const result = await invoke<{ entities: number; relationships: number }>("capture_and_extract");
+      if (!Number.isSafeInteger(result.entities) || !Number.isSafeInteger(result.relationships)) {
+        throw new Error('invalid extraction result');
+      }
       const entityCount = Math.max(0, result.entities);
       const relationshipCount = Math.max(0, result.relationships);
       addLog(`提取成功！新增节点: ${entityCount}, 关系: ${relationshipCount}`, "success");
@@ -107,9 +110,12 @@ export function useOmniContext() {
       return { ok: true, entities: entityCount, relationships: relationshipCount };
 
     } catch (error) {
-      console.error(error);
-      addLog(`沉淀操作失败: ${String(error)}`, "error");
-      return { ok: false, error: String(error) };
+      // Native failures can include local paths. Only fixed outcomes may leave the hook.
+      const reason = String(error);
+      const code = reason.includes('blocked for the foreground') ? 'blocked'
+        : /foreground|authorization|policy|paused|privacy|capture denied/i.test(reason) ? 'unconfirmed' : 'failed';
+      addLog('未确认本次捕获结果', 'warning');
+      return { ok: false, error: code };
     }
   }, [addLog]);
 

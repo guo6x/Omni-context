@@ -1,0 +1,179 @@
+"""Offline smoke test for static desktop UI. No Tauri process, models or operating-system input."""
+import argparse
+import json
+import os
+import re
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+ROOT = (Path(__file__).resolve().parents[1] / "out").resolve()
+URL = "https://omni.invalid/"
+INIT = """() => {
+  if (location.hostname !== "omni.invalid") return;
+  const query = new URLSearchParams(location.search);
+  const label = query.get('window') || 'main';
+  window.__OMNI_BRAIN_PORT__ = 39773;
+  localStorage.setItem('omnicontext_language', query.get('lang') || 'zh');
+  localStorage.setItem('omni_onboarded','true');
+  localStorage.setItem('omni_onboarded_v2','true');
+  localStorage.setItem('omnicontext-settings',JSON.stringify({behavior:{
+    capturePaused:true, defaultFloatingHUD:query.has('pinned'), autoHUD:query.has('auto')
+  }}));
+  const state = window.fixture = {events: [], handlers: {}, visible: false, calls: [], gen:0};
+  window.__TAURI_METADATA__ = {__currentWindow:{label},__windows:[{label:'main'},{label:'hud'}]};
+  state.fire = (event,payload) => {
+    const handler = state.handlers[event];
+    if (!handler) throw new Error('Missing fixture listener: '+event);
+    window['_'+handler]({event,id:handler,windowLabel:label,payload});
+  };
+  window.__TAURI_IPC__ = m => {
+    let value = null, error = false;
+    const msg = m.message;
+    if (m.__tauriModule === 'Window') {
+      if (msg?.data?.label === 'hud') {
+        const kind = msg.data.cmd.type;
+        if (kind === 'isVisible') value = state.visible;
+        if (kind === 'show' || kind === 'hide') {
+          state.visible = kind === 'show';
+          state.calls.push(kind);
+        }
+      }
+    } else if (m.__tauriModule === 'Event') {
+      if (msg.cmd === 'listen') {
+        state.handlers[msg.event] = msg.handler;
+        value = msg.handler;
+      } else if (msg.cmd === 'emit' && msg.event.startsWith('hud-')) {
+        state.events.push({target:msg.windowLabel,event:msg.event,data:msg.payload});
+      }
+    } else if (m.cmd === 'invalidate_capture_policy') value = ++state.gen;
+    else if (m.cmd === 'sync_capture_policy') error = m.expectedGeneration !== state.gen || !m.capturePaused;
+    else if (m.cmd === 'get_local_api_token') value = 'synthetic';
+    else if (m.cmd === 'load_import_recovery') value = '[]';
+    else if (m.cmd === 'get_pending_import_jobs') value = [];
+    else if (m.cmd === 'get_system_status') value = {brain_server_running:true,udp_listener_running:false,last_event:null};
+    else if (!['tauri','register_global_shortcuts','set_close_behavior'].includes(m.cmd)) {
+      state.calls.push('unexpected:' + m.cmd);
+      error = true;
+    }
+    queueMicrotask(()=>window['_'+(error?m.error:m.callback)]?.(error?'fixture denied':value));
+  };
+}"""
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--evidence', required=True, type=Path)
+    ap.add_argument('--browser-executable', type=Path,
+                    default=Path(os.getenv('ProgramFiles(x86)', '')) / 'Microsoft/Edge/Application/msedge.exe')
+    args = ap.parse_args()
+    args.evidence.mkdir(exist_ok=False, parents=True)
+    assert (ROOT / 'index.html').is_file()
+    failures, errors, checks = [], [], []
+    api = {'/health': {'status':'ok'}, '/api/notifications': [],
+           '/api/graph/context': {'entities':[], 'relationships':[], 'total':0},
+           '/api/settings/llm': {'success':True}, '/api/discussions': []}
+
+    def route(r):
+        u = urlsplit(r.request.url)
+        if u.scheme == 'https' and u.hostname == 'omni.invalid':
+            path = (ROOT / (unquote(u.path.lstrip('/')) or 'index.html')).resolve()
+            if ROOT in path.parents and path.is_file():
+                return r.fulfill(path=path)
+        if u.hostname == '127.0.0.1' and u.port == 39773 and u.path in api:
+            return r.fulfill(json=api[u.path], headers={'Access-Control-Allow-Origin': URL[:-1],
+                             'Access-Control-Allow-Headers':'*', 'Access-Control-Allow-Methods':'*'})
+        failures.append(u.path if u.hostname in ['omni.invalid', '127.0.0.1'] else 'external')
+        r.abort()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=str(args.browser_executable),
+                                     args=['--no-first-run', '--disable-background-networking',
+                                           '--disable-component-update', '--disable-sync'])
+        context = browser.new_context(locale='zh-CN', service_workers='block', reduced_motion='reduce')
+        context.route('**/*', route)
+        context.add_init_script('(' + INIT + ')()')
+        page = context.new_page()
+        page.on('pageerror', lambda e: errors.append(type(e).__name__))
+        page.set_default_timeout(12000)
+
+        def home(query):
+            page.goto(URL+'?'+query, wait_until='domcontentloaded')
+            expect(page.get_by_test_id('startup-splash')).to_be_hidden()
+            expect(page.get_by_test_id('header-privacy')).to_have_attribute('data-state','paused')
+            page.wait_for_function("fixture.handlers['global-shortcut']")
+            page.wait_for_timeout(200)
+
+        def shortcut():
+            page.evaluate("fixture.fire('global-shortcut','precipitate')")
+            page.wait_for_timeout(180)
+
+        def verify(name, events):
+            calls = page.evaluate('fixture.calls')
+            assert calls == events, (name, calls, events)
+            assert not failures and not errors, (failures, errors)
+            checks.append(name)
+            print('PASS',name,flush=True)
+
+        try:
+            home('quiet')
+            shortcut()
+            verify('paused shortcut respects automatic feedback off', [])
+            page.keyboard.press('Control+Shift+r')
+            page.wait_for_timeout(240)
+            verify('reset respects automatic feedback off', [])
+            button = page.get_by_role('button', name=re.compile('悬浮 HUD'))
+            button.click()
+            expect(button).to_have_attribute('aria-pressed','true')
+            shortcut()
+            page.wait_for_function("""fixture.events.some(e=>e.event==='hud-update' &&
+              e.target==='hud' && e.data.status==='warning' && e.data.message==='捕获已暂停')""")
+            verify('messages addressed to the actual HUD window', ['show'])
+            page.evaluate("fixture.visible=false;fixture.fire('hud-hidden')")
+            expect(button).to_have_attribute('aria-pressed','false')
+            verify('closing the HUD resets the main control', ['show'])
+
+            home('auto')
+            shortcut()
+            page.wait_for_function("fixture.calls.join(',')==='show,hide'")
+            verify('temporary hint closes itself', ['show','hide'])
+            shortcut()
+            button.click()
+            expect(button).to_have_attribute('aria-pressed','false')
+            button.click()
+            expect(button).to_have_attribute('aria-pressed','true')
+            page.wait_for_timeout(3300)
+            verify('old timeout cannot hide a manually reopened HUD', ['show','hide','show','hide','show'])
+
+            home('auto&pinned')
+            expect(button).to_have_attribute('aria-pressed','true')
+            shortcut()
+            page.keyboard.press('Control+Shift+r')
+            page.wait_for_timeout(3300)
+            verify('pinned HUD survives repeated results', ['show'])
+
+            page.set_viewport_size({'width':400,'height':210})
+            for language, copy, label in [('zh','捕获已暂停','注意'),('en','Capture paused','Warning')]:
+                page.goto(URL+'?window=hud&lang='+language,wait_until='domcontentloaded')
+                page.wait_for_function("fixture.handlers['hud-update']")
+                page.evaluate("m=>fixture.fire('hud-update',{status:'warning',message:m})",copy)
+                expect(page.get_by_text(copy,exact=True)).to_be_visible()
+                expect(page.get_by_text(label,exact=True)).to_be_visible()
+                button = page.get_by_role('button')
+                assert button.bounding_box()['width'] >= 28
+                assert page.evaluate('document.body.scrollWidth<=innerWidth&&document.body.scrollHeight<=innerHeight')
+                page.screenshot(path=str(args.evidence/f'hud-{language}.png'),animations='disabled')
+                button.click()
+                page.wait_for_function("fixture.events.some(x=>x.event==='hud-hidden' && x.target==='main')")
+                verify(language+' HUD label, fit and close', ['hide'])
+        finally:
+            report = {'type':'Static production bundle, headless Edge, synthetic IPC and HTTP only',
+                      'checks':checks,'errors':errors,'unhandled':failures,'passed':len(checks)==9 and not failures and not errors}
+            (args.evidence/'result.json').write_text(json.dumps(report,indent=2),encoding='utf8')
+            context.close()
+            browser.close()
+
+
+if __name__ == '__main__':
+    main()
