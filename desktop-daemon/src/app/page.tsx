@@ -727,21 +727,6 @@ function MainApp() {
     }
   }, [hudStatus, hudMessage, t]);
 
-  useEffect(() => {
-    const timer = setTimeout(async () => {
-      setHudMessage(t('hud.welcome'));
-      setHudStatus("listening");
-      pushFloatingHUD("listening", t('hud.welcome'));
-      await toggleFloatingHUD(true);
-      setFloatingHudOn(true);
-      setTimeout(async () => {
-        await toggleFloatingHUD(false);
-        setFloatingHudOn(false);
-      }, 4000);
-    }, 1000);
-    return () => clearTimeout(timer);
-  }, []);
-
   // 若用户在设置里开启了「默认弹出悬浮 HUD」，启动后自动显示一次
   const floatingHudAutoShown = useState(() => ({ done: false }))[0];
   useEffect(() => {
