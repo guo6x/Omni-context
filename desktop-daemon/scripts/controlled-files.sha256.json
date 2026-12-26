@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T16:22:41.948Z",
+  "generatedAt": "2026-12-26T16:53:29.256Z",
   "files": {
     "package.json": "f00feadac9e444cb7d773647e9daacfcbf413d02bee19ecb192ee7347c58be71",
     "next.config.js": "36d83548dafb510e0b1934e337566ed9bc946613e1fa5699e3639389d5027f6a",
@@ -12,7 +12,7 @@
     "src-tauri/build.rs": "7168c36b13189b57efe81852e181b3ac42bdd992465fee3791bff0dac0edff05",
     "src-tauri/tauri.conf.json": "b450a65f6ef8bb3afcbac6409f7a4099cc13b344fbc239ad4893d45d51689e05",
     "src-tauri/tauri.prod.conf.json": "2df5066bb0e18fb89a6f00aea7dc237edd5679a20323f9f4d0389b6a5c20ccc0",
-    "src-tauri/tauri.acceptance.conf.json": "2948fb585489c5e0af3b79299647ba205faa5d45d73ca95ceb92dd3aae84bc2e",
+    "src-tauri/tauri.acceptance.conf.json": "9373d505037ff5d4722af21ce96e57c7cccb10eda763a85d994cc8fdd175d8c1",
     "src-tauri/tauri.ci.conf.json": "f1754a45111c2870d849882b3a0aaeef2a88a17e5259848accc2d6ffc23a4228",
     "src-tauri/src/brain_server.rs": "d1a8c0ce7d9a3fcf858c999b0b8decaffb8fb7e232eb19c5bc6473d3563a32ea",
     "src-tauri/src/capture_policy.rs": "d2a37ace4ca5fcb8838ba252f3cdd5b4eccf0bf1a06977ac2e05505a5e359d96",
@@ -22,7 +22,7 @@
     "src-tauri/src/hardware_actions.rs": "736ff4f9ebfbd55b51bea89e149ad1f2888becf83c8c73fc546561e6fc3a4469",
     "src-tauri/src/import_recovery.rs": "6d6c98d6bc87fceb2cd403b9d1d9dc2594cf4467570d49784119d8e97d218301",
     "src-tauri/src/log_writer.rs": "c129e3ed97b142b92c3276c924e3b6520403d8f03fef606e068fe28f8c9aa95d",
-    "src-tauri/src/main.rs": "607c29ef8de3459927db41cfd802594237983fec015d2ef991edaa1c63527ea3",
+    "src-tauri/src/main.rs": "bef60cdbf5251ad93bed34bb61f9ea1a2fe83431784126164bcae84906001305",
     "src-tauri/src/mcp_helper.rs": "737eb4fb8b80cdf5935dd0705ca56748c358773553e5dfdf15ed1a1db02809a9",
     "src-tauri/src/screen_capture.rs": "2c13b3a9c0ab4303959a35c587705af7edfa800952c1e9bf1970c62e75407497",
     "src-tauri/src/startup_instance.rs": "67371c46bbe9753dc090205d6174ca14754057011dd200a0ed9237e1c4ee5053",

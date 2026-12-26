@@ -517,6 +517,8 @@ export default function SettingsPanel({
   };
 
   const [version, setVersion] = useState(desktopPackage.version);
+  const updatesEnabled = typeof window === 'undefined'
+    || (window as Window & { readonly __OMNI_UPDATES_ENABLED__?: boolean }).__OMNI_UPDATES_ENABLED__ !== false;
   const [autostart, setAutostart] = useState<boolean>();
   const [confirmEnable, setConfirmEnable] = useState(false);
   const captureButton = useRef<HTMLButtonElement>(null);
@@ -1577,6 +1579,7 @@ export default function SettingsPanel({
                     </div>
                   </div>
 
+                  {updatesEnabled ? (
                   <div className="p-4 bg-black/20 rounded-lg border border-white/5">
                     <div className="flex items-center justify-between">
                       <div>
@@ -1609,6 +1612,12 @@ export default function SettingsPanel({
                       </button>
                     </div>
                   </div>
+                  ) : (
+                    <p className="rounded-lg border border-white/10 p-4 text-sm text-slate-300" data-testid="manual-updates">
+                      {zh ? '此版本不会自动更新。请向提供安装包的人核对版本和校验值后再更新。'
+                        : 'Automatic updates are off. Confirm the version and checksum with your provider before updating.'}
+                    </p>
+                  )}
 
                   <div className="p-4 bg-black/20 rounded-lg border border-white/5 space-y-3">
                     <div className="text-white font-medium">{t('app.title')}</div>
