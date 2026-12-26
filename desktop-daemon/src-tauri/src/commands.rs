@@ -304,21 +304,47 @@ pub async fn enable_cli_reopen() -> Result<ControlSessionInfo, String> {
 
 #[tauri::command]
 pub async fn disable_cli_approvals() -> Result<(), String> {
-    if let Ok(secret) = std::env::var("NATIVE_BRIDGE_SECRET") {
-        if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
-            let _ = client
-                .post(format!(
-                    "{}/internal/control/session/revoke",
-                    brain_server::brain_api_url()
-                ))
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {secret}"))
-                .send()
-                .await;
+    // Clear local sessions even when Brain cannot acknowledge revocation.
+    // A missing server receipt must never appear as a successful revoke.
+    let confirmed = match std::env::var("NATIVE_BRIDGE_SECRET") {
+        Ok(secret) if !secret.is_empty() => {
+            revoke_cli_sessions(&brain_server::brain_api_url(), &secret)
+                .await
+                .is_ok()
         }
-    }
+        _ => false,
+    };
     brain_server::clear_control_session();
     brain_server::clear_verification_session();
     brain_server::clear_reopen_session();
+    let cleared = [
+        brain_server::control_session_file(),
+        brain_server::verification_session_file(),
+        brain_server::reopen_session_file(),
+    ]
+    .iter()
+    .all(|path| matches!(path.try_exists(), Ok(false)));
+    if !confirmed || !cleared {
+        return Err("command-line revocation could not be confirmed".into());
+    }
+    Ok(())
+}
+
+async fn revoke_cli_sessions(base_url: &str, secret: &str) -> Result<(), String> {
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|_| "revocation client unavailable")?
+        .post(format!("{base_url}/internal/control/session/revoke"))
+        .bearer_auth(secret)
+        .send()
+        .await
+        .map_err(|_| "revocation server unavailable")?;
+    if response.status() != reqwest::StatusCode::NO_CONTENT {
+        return Err("missing revocation receipt".into());
+    }
     Ok(())
 }
 
@@ -1064,97 +1090,86 @@ pub fn mcp_open_config_folder(client_id: String) -> Result<(), String> {
     mcp_helper::open_config_folder(&client_id)
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ForegroundWindowInfo {
-    pub title: String,
-    pub process_name: String,
+/// Read only for the native policy gate. Never expose window titles to the WebView.
+#[cfg(windows)]
+pub(crate) fn get_foreground_window_info() -> Result<crate::capture_policy::ForegroundWindow, String>
+{
+    if crate::low_resource_evaluation_enabled(std::env::var("OMNI_EVALUATION_MODE").ok().as_deref())
+    {
+        // A controlled installation must never observe the host user's
+        // windows, desktop pixels or clipboard, even with an active policy.
+        return Err("foreground inspection unavailable in evaluation mode".into());
+    }
+    inspect_window(|| unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() })
 }
 
-/// 获取当前前台窗口的标题和进程名（Windows）。
-/// macOS / Linux 返回 TODO 占位符，后续补做。
-#[tauri::command]
-pub fn get_foreground_window_info() -> Result<ForegroundWindowInfo, String> {
-    #[cfg(target_os = "windows")]
-    {
-        // SAFETY: 调用 Windows API，所有 unsafe 调用都有对应的安全检查
-        unsafe {
-            use windows::core::PWSTR;
-            use windows::Win32::Foundation::CloseHandle;
-            use windows::Win32::System::Threading::{
-                OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_NATIVE,
-                PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
-            };
-            use windows::Win32::UI::WindowsAndMessaging::{
-                GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-            };
+#[cfg(windows)]
+pub(crate) fn inspect_window(
+    selected: impl Fn() -> windows::Win32::Foundation::HWND,
+) -> Result<crate::capture_policy::ForegroundWindow, String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, GetWindowThreadProcessId};
 
-            let hwnd = GetForegroundWindow();
-            if hwnd.0 == 0 {
-                return Err("无法获取前台窗口".to_string());
-            }
-
-            // 获取窗口标题
-            let mut title_buf = [0u16; 512];
-            let title_len = GetWindowTextW(hwnd, &mut title_buf);
-            let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
-
-            // 获取进程 ID
-            let mut process_id: u32 = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut process_id));
-
-            let process_name = if process_id != 0 {
-                // 打开进程句柄获取进程名
-                let h_process = OpenProcess(
-                    PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
-                    false,
-                    process_id,
-                );
-                match h_process {
-                    Ok(handle) => {
-                        let mut name_buf = [0u16; 260];
-                        let mut name_len: u32 = name_buf.len() as u32;
-                        let result = QueryFullProcessImageNameW(
-                            handle,
-                            PROCESS_NAME_NATIVE,
-                            PWSTR(name_buf.as_mut_ptr()),
-                            &mut name_len,
-                        );
-                        let _ = CloseHandle(handle);
-                        if result.is_ok() {
-                            let full_path =
-                                String::from_utf16_lossy(&name_buf[..name_len as usize]);
-                            // 只取文件名（去掉路径）
-                            let name = std::path::Path::new(&full_path)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or(full_path);
-                            name
-                        } else {
-                            format!("PID:{}", process_id)
-                        }
-                    }
-                    Err(_) => format!("PID:{}", process_id),
-                }
-            } else {
-                "Unknown".to_string()
-            };
-
-            Ok(ForegroundWindowInfo {
-                title,
-                process_name,
-            })
+    // SAFETY: All handles are checked, buffers live through the calls, and
+    // the process handle is closed before processing the returned name.
+    unsafe {
+        let hwnd = selected();
+        if hwnd.0 == 0 {
+            return Err("no foreground window".into());
         }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        // TODO: macOS 用 NSWorkspace.frontmostApplication，Linux 用 xdotool / XGetInputFocus
-        // 本期仅 Windows，其他平台返回占位符
-        Ok(ForegroundWindowInfo {
-            title: "".to_string(),
-            process_name: "".to_string(),
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return Err("unknown foreground process".into());
+        }
+        let mut title = [0u16; 1024];
+        let title_len = GetWindowTextW(hwnd, &mut title);
+        // Empty, unreadable and possibly truncated titles cannot be checked
+        // against the user's full exclusion list.
+        if title_len <= 0 || title_len as usize >= title.len() - 1 {
+            return Err("unverifiable foreground title".into());
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .map_err(|_| "unknown foreground process")?;
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        let process = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(name.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(handle);
+        process.map_err(|_| "unknown foreground image")?;
+        let path = String::from_utf16_lossy(&name[..len as usize]);
+        let process_name = Path::new(&path)
+            .file_name()
+            .ok_or("missing foreground image")?
+            .to_string_lossy()
+            .into_owned();
+        let mut last_pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut last_pid));
+        if last_pid != pid || selected() != hwnd {
+            return Err("foreground changed".into());
+        }
+        Ok(crate::capture_policy::ForegroundWindow {
+            window_id: hwnd.0,
+            process_id: pid,
+            process_name,
+            title: String::from_utf16_lossy(&title[..title_len as usize]),
         })
     }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn get_foreground_window_info() -> Result<crate::capture_policy::ForegroundWindow, String>
+{
+    Err("foreground inspection unavailable".into())
 }
 
 #[tauri::command]
@@ -1243,6 +1258,39 @@ mod ipc_surface_tests {
     //! This is a structural source-level assertion over the real registry.
 
     const MAIN_SRC: &str = include_str!("main.rs");
+
+    #[tokio::test]
+    async fn command_line_revocation_requires_a_positive_brain_receipt() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for status in [
+            "204 No Content",
+            "403 Forbidden",
+            "500 Internal Server Error",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                let mut offset = 0;
+                while !buf[..offset].windows(4).any(|w| w == b"\r\n\r\n") {
+                    let count = socket.read(&mut buf[offset..]).await.unwrap();
+                    assert_ne!(count, 0);
+                    offset += count;
+                }
+                let text = String::from_utf8_lossy(&buf[..offset]).to_lowercase();
+                assert!(text.starts_with("post /internal/control/session/revoke "));
+                assert!(text.contains("authorization: bearer synthetic-only"));
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let result =
+                super::revoke_cli_sessions(&format!("http://{address}"), "synthetic-only").await;
+            server.await.unwrap();
+            assert_eq!(result.is_ok(), status.starts_with("204"));
+        }
+    }
 
     #[test]
     fn no_generic_execute_or_readback_ipc() {

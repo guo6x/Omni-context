@@ -11,8 +11,7 @@ import { createDiscussionSession, createPendingDecisionWriteGate, saveDiscussion
 import { createAskAnswerBookmark, normalizePersistedAnswerTurns, type PersistedAnswerTurn } from '@/lib/answer-turn-compat';
 import { createRequestDeadline, type RequestDeadlineResult } from '@/lib/request-deadline';
 import { getRelationshipStyle } from '@/lib/relationship-styles';
-import { useSettings } from "@/hooks/useSettings";
-import { THEMES, NODE_TYPE_TO_THEME_KEY } from "@/lib/themes";
+import { THEMES, NODE_TYPE_TO_THEME_KEY, type ThemeId } from "@/lib/themes";
 
 const ASK_REQUEST_TIMEOUT_MS = 30_000;
 
@@ -228,6 +227,7 @@ type SourcePreview = {
 
 
 interface GraphViewer3DProps {
+  themeId: ThemeId;
   entities: Entity[];
   relationships: Relationship[];
   onDataChanged?: () => void;
@@ -247,14 +247,12 @@ export default function GraphViewer3D({
   askRequest,
   onReviewDecisions,
   onOpenLlmSettings,
+  themeId,
 }: GraphViewer3DProps) {
   const { t, language } = useTranslation();
   const toast = useToast();
 
-  const { settings } = useSettings();
-  const currentTheme = useMemo(() => {
-    return THEMES[settings.appearance.theme] || THEMES['neutral-dark'];
-  }, [settings.appearance.theme]);
+  const currentTheme = THEMES[themeId] || THEMES['neutral-dark'];
 
   const getThemeColor = useCallback((type: string) => {
     const themeKey = NODE_TYPE_TO_THEME_KEY[type] || 'concept';

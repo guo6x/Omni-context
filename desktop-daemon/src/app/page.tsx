@@ -102,27 +102,16 @@ function isHudWindowSync(): boolean {
   if (typeof window === 'undefined') return false;
   // Tauri 注入 __TAURI_METADATA__，里面 currentWindow.label === 'hud'
   const meta: any = (window as any).__TAURI_METADATA__;
-  return meta?.currentWindow?.label === 'hud';
+  return (meta?.__currentWindow ?? meta?.currentWindow)?.label === 'hud';
 }
 
 export default function Home() {
-  const [isHudWindow, setIsHudWindow] = useState<boolean>(isHudWindowSync());
-
-  // SSR/CSR mismatch 保护：客户端再确认一遍 label
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const { appWindow } = await import('@tauri-apps/api/window');
-        if (!cancelled) setIsHudWindow(appWindow.label === 'hud');
-      } catch {}
-    })();
-    return () => { cancelled = true; };
-  }, []);
-
-  if (isHudWindow) {
-    return <FloatingHUD />;
-  }
+  // Resolve the WebView identity before mounting any main-window effects.
+  // In particular, the hidden HUD must never publish a second capture policy.
+  const [isHudWindow, setIsHudWindow] = useState<boolean | null>(null);
+  useEffect(() => { setIsHudWindow(isHudWindowSync()); }, []);
+  if (isHudWindow === null) return null;
+  if (isHudWindow) return <FloatingHUD />;
 
   return <MainApp />;
 }
@@ -191,8 +180,6 @@ function MainApp() {
   const {
     error: capturePolicySyncError,
     pending: capturePolicySyncPending,
-    retry: retryCapturePolicySync,
-    retrying: retryingCapturePolicySync,
   } = useCapturePolicySyncStatus();
   const capturePolicyNeedsSafeRecovery = isCapturePolicyRevokedError(capturePolicySyncError);
   const { status, hasConnectedOnce, addLog, triggerPrecipitate, triggerDecision, triggerReset, refreshTrigger } = useOmniContext();
@@ -323,24 +310,18 @@ function MainApp() {
     };
   }, [setShowSettings]);
 
-  // 监听托盘"暂停/恢复抓取"事件
+  // The tray is a one-way emergency stop. A repeated click or an old
+  // renderer snapshot must never turn an already paused policy back on.
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    (async () => {
-      try {
-        const { listen } = await import('@tauri-apps/api/event');
-        const res = await listen('toggle-capture-pause', () => {
-          updateBehavior({ capturePaused: !settings.behavior.capturePaused });
-        });
-        unlisten = res;
-      } catch (e) {
-        console.warn('无法监听 toggle-capture-pause 事件:', e);
-      }
-    })();
+    let active = true;
+    const listening = listen('capture-pause-requested', () => {
+      if (active) void updateBehavior({ capturePaused: true });
+    }).catch(() => undefined);
     return () => {
-      if (unlisten) unlisten();
+      active = false;
+      void listening.then(stop => stop?.());
     };
-  }, [updateBehavior, settings.behavior.capturePaused]);
+  }, [updateBehavior]);
 
   // 监听自动更新检查结果（Rust 启动后 30 秒）
   useEffect(() => {
@@ -559,7 +540,7 @@ function MainApp() {
               break;
             }
             case 'openSettings':
-              setShowSettings(prev => !prev);
+              setShowSettings(true);
               break;
             case 'connectHardware':
               handleConnectHardware();
@@ -586,7 +567,12 @@ function MainApp() {
       return { ok: false, error: t('hud.precipitate_in_progress') };
     }
 
-    // 隐私检查 1：暂停抓取
+    if (capturePolicySyncPending || capturePolicySyncError) {
+      const message = t('hud.capture_unconfirmed');
+      toast.warning(message, t('hud.capture_paused_hint'));
+      return { ok: false, error: message };
+    }
+
     if (settings.behavior.capturePaused) {
       const paused = t('hud.capture_paused');
       setHudMessage(paused);
@@ -596,7 +582,7 @@ function MainApp() {
       setFloatingHudOn(true);
       addLog(paused, "warning");
       // 显示 toast 提醒用户抓屏已暂停，并提供打开设置的指引
-      const settingsHint = t('hud.capture_paused_hint') || '请在设置 → 行为中开启抓取';
+      const settingsHint = t('hud.capture_paused_hint');
       toast.warning(paused, settingsHint);
       if (settings.behavior.autoHUD) {
         setTimeout(async () => {
@@ -607,37 +593,8 @@ function MainApp() {
       return { ok: false, error: paused };
     }
 
-    // 隐私检查 2：敏感应用排除
-    if (settings.behavior.captureBlocklist.length > 0) {
-      try {
-        const fgInfo = await invoke<{ title: string; process_name: string }>('get_foreground_window_info');
-        const lowerTitle = fgInfo.title.toLowerCase();
-        const lowerProc = fgInfo.process_name.toLowerCase();
-        for (const rule of settings.behavior.captureBlocklist) {
-          if (rule.length === 0) continue;
-          const lowerRule = rule.toLowerCase();
-          if (lowerTitle.includes(lowerRule) || lowerProc.includes(lowerRule)) {
-            const blocked = t('hud.capture_blocked').replace('{app}', fgInfo.process_name || fgInfo.title);
-            setHudMessage(blocked);
-            setHudStatus("warning");
-            pushFloatingHUD("warning", blocked);
-            await toggleFloatingHUD(true);
-            setFloatingHudOn(true);
-            addLog(blocked, "warning");
-            if (settings.behavior.autoHUD) {
-              setTimeout(async () => {
-                await toggleFloatingHUD(false);
-                setFloatingHudOn(false);
-              }, 2000);
-            }
-            return { ok: false, error: blocked };
-          }
-        }
-      } catch (e) {
-        // 获取前台窗口信息失败，继续执行（非 Windows 平台或 API 失败）
-        console.warn('get_foreground_window_info 失败，跳过敏感应用检测:', e);
-      }
-    }
+    // Window metadata and captured bytes stay in Rust. The native command
+    // checks the same authorization before each read and before submission.
 
     isPrecipitating.current = true;
 
@@ -655,7 +612,15 @@ function MainApp() {
       const result = await triggerPrecipitate();
       finalResult = result;
 
-      if (result.ok && result.entities !== undefined && result.entities > 0) {
+      if (!result.ok && /foreground|authorization|policy|paused|privacy/i.test(result.error ?? '')) {
+        const message = result.error?.includes('blocked for the foreground')
+          ? t('hud.capture_blocked')
+          : t('hud.capture_unconfirmed');
+        setHudMessage(message);
+        setHudStatus("warning");
+        pushFloatingHUD("warning", message);
+        finalResult = { ok: false, error: message };
+      } else if (result.ok && result.entities !== undefined && result.entities > 0) {
         const done = t('hud.precipitate_success')
           .replace('{entities}', String(result.entities))
           .replace('{relationships}', String(result.relationships ?? 0));
@@ -994,19 +959,13 @@ function MainApp() {
       {/* A native-policy sync failure can be triggered from the tray while this
           window is hidden. Keep the safe-deny state visible in the main window
           until an explicit retry confirms the native policy. */}
-      {capturePolicySyncPending && (
-        <div role="status" aria-live="polite" className="border-b border-cyan-700/50 bg-cyan-950/30 px-4 py-2">
-          <div className="flex items-center gap-3 text-xs text-cyan-100">
-            <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-cyan-300" aria-hidden="true" />
-            <span className="min-w-0 flex-1">
-              {language === 'zh'
-                ? '正在由本机确认隐私策略；暂停或恢复尚未确认，已开始的捕获/提交可能仍在收尾。请等待状态确认后再判断。'
-                : 'The native privacy policy is being confirmed. Pause/resume is not confirmed yet, and an already-started capture or submission may still be finishing. Wait for confirmation before assuming its state.'}
-            </span>
-          </div>
+      {capturePolicySyncPending && !capturePolicySyncError && !showSettings && (
+        <div role="status" className="flex items-center justify-center gap-2 border-b border-white/10 px-4 py-1 text-xs text-slate-300">
+          <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          {language === 'zh' ? '正在确认隐私设置，请暂时不要使用捕获。' : 'Confirming privacy settings. Wait before using capture.'}
         </div>
       )}
-      {capturePolicySyncError && (
+      {capturePolicySyncError && !showSettings && (
         <div
           data-testid="capture-policy-sync-alert"
           role="alert"
@@ -1052,27 +1011,15 @@ function MainApp() {
                 >
                   {language === 'zh' ? '退出 Omni-Context' : 'Exit Omni-Context'}
                 </button>
-              ) : !capturePolicyNeedsSafeRecovery && <button
-                type="button"
-                onClick={() => void retryCapturePolicySync()}
-                disabled={retryingCapturePolicySync || capturePolicySyncPending}
-                aria-busy={retryingCapturePolicySync}
-                data-testid="capture-policy-sync-retry"
-                className="inline-flex items-center gap-2 rounded-md border border-amber-500/80 px-3 py-1.5 text-xs font-medium text-amber-100 transition-colors hover:bg-amber-900/60 disabled:cursor-wait disabled:opacity-60"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${retryingCapturePolicySync ? 'animate-spin' : ''}`} aria-hidden="true" />
-                {retryingCapturePolicySync
-                  ? (language === 'zh' ? '正在重试…' : 'Retrying…')
-                  : (language === 'zh' ? '重试同步' : 'Retry sync')}
-              </button>}
-              {!capturePolicySyncError.includes('无法确认原生捕获已停止') && <button
+              ) : null}
+              <button
                 type="button"
                 onClick={() => { setSettingsTab('privacy'); setShowSettings(true); }}
                 data-testid="capture-policy-sync-open-settings"
                 className="rounded-md px-2 py-1.5 text-xs text-amber-200/90 transition-colors hover:bg-amber-900/40 hover:text-amber-100"
               >
                 {language === 'zh' ? '打开隐私设置' : 'Open privacy settings'}
-              </button>}
+              </button>
             </div>
           </div>
         </div>
@@ -1090,6 +1037,7 @@ function MainApp() {
           </div>
         )}
         <GraphViewer
+          themeId={settings.appearance.theme}
           entities={entities}
           relationships={relationships}
           askRequest={askRequest}

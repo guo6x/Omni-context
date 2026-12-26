@@ -110,8 +110,10 @@ export function createCapturePolicySynchronizer(options: CapturePolicySyncOption
     throw new Error('Capture-policy IPC timeout must be a positive finite number');
   }
   let queue: Promise<void> = Promise.resolve();
+  let confirmed: { generation: number; policy: CapturePolicySnapshot } | null = null;
 
   const invokeInvalidation = async (requireReconfirmation: boolean): Promise<number> => {
+    confirmed = null;
     const generation = await invokeWithTimeout(
       options.invokeNative,
       'invalidate_capture_policy',
@@ -165,12 +167,10 @@ export function createCapturePolicySynchronizer(options: CapturePolicySyncOption
         captureBlocklist: policy.captureBlocklist,
         explicitConfirmation,
       }, timeoutMs);
+      confirmed = { generation: expectedGeneration, policy };
     } catch (error) {
       await invalidateBestEffort();
-      if (String(error).includes('explicit privacy settings confirmation required')) {
-        throw new CapturePolicyReconfirmationRequiredError(error);
-      }
-      throw error;
+      throw new CapturePolicyReconfirmationRequiredError(error);
     }
   };
 
@@ -196,6 +196,19 @@ export function createCapturePolicySynchronizer(options: CapturePolicySyncOption
 
   return {
     sync,
+    // An action may proceed only with the exact last native acknowledgement
+    // and the same active policy still present in durable settings.
+    canConfirm(generation: number): boolean {
+      if (!confirmed || generation !== confirmed.generation || confirmed.policy.capturePaused) return false;
+      try {
+        const current = readCapturePolicy(options.readPersistedSettings(), options.defaults);
+        return !current.capturePaused
+          && current.captureBlocklist.length === confirmed.policy.captureBlocklist.length
+          && current.captureBlocklist.every((rule, i) => rule === confirmed?.policy.captureBlocklist[i]);
+      } catch {
+        return false;
+      }
+    },
     /** Revoke native capture before a settings transaction can fail. */
     invalidate: async (): Promise<void> => {
       await invalidateNativePolicy(true);

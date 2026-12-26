@@ -88,41 +88,88 @@ async fn submit_and_wait(
     wait_for_job(client, base_url, token, &job_id).await
 }
 
-pub async fn execute_precipitate() -> Result<Vec<String>, String> {
-    // The native capture lease covers both reads and commits their result only
-    // if policy and foreground authorization still win against a tray revoke.
-    let ((screenshot, clipboard), authorization) =
+async fn read_inputs() -> Result<(String, String, capture_policy::CaptureAuthorization), String> {
+    let (screenshot, authorization) =
         capture_policy::run_current_if_allowed_with_authorization(|| async {
-            let screenshot = screen_capture::capture_screen_base64()
+            screen_capture::capture_screen_base64()
                 .await
-                .map_err(|error| format!("screen capture failed: {error}"))?;
-            let clipboard = clipboard::get_clipboard_content()
-                .await
-                .map_err(|error| format!("clipboard read failed: {error}"))?;
-            Ok((screenshot, clipboard))
+                .map_err(|_| "screen capture failed".to_string())
         })
         .await?;
-    // Keep hardware ingestion on the same loopback Brain selected by the
-    // Desktop process. A legacy URL override is accepted only when it is a
-    // loopback URL; test ports are configured with OMNI_BRAIN_PORT instead.
-    let base_url = std::env::var("OMNI_BRAIN_URL")
-        .ok()
-        .filter(|value| {
-            reqwest::Url::parse(value)
-                .map(|url| {
-                    url.scheme() == "http"
-                        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"))
-                        && url.query().is_none()
-                        && url.fragment().is_none()
-                })
-                .unwrap_or(false)
-        })
-        .unwrap_or_else(brain_server::brain_api_url);
-    let token = brain_server::ensure_local_token()?;
-    let client = reqwest::Client::builder()
+    // PNG encoding can take time. A pause or focus change after the first
+    // read must prevent the second one, not just discard both afterwards.
+    let clipboard = capture_policy::run_with_capture_authorization(&authorization, || async {
+        clipboard::get_clipboard_content()
+            .await
+            .map(|content| content.unwrap_or_default())
+            .map_err(|_| "clipboard read failed".to_string())
+    })
+    .await?;
+    Ok((screenshot, clipboard, authorization))
+}
+
+fn capture_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(70))
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| "local capture client unavailable".to_string())
+}
+
+#[derive(Deserialize, serde::Serialize)]
+pub struct CaptureSummary {
+    entities: i64,
+    relationships: i64,
+}
+
+async fn post_extraction(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    screenshot: &str,
+    clipboard: &str,
+) -> Result<CaptureSummary, String> {
+    let response = client
+        .post(format!("{base_url}/api/graph/extract"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "screenshot": screenshot, "clipboard": clipboard }))
+        .send()
+        .await
+        .map_err(|_| "local extraction request failed".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "local extraction failed (HTTP {})",
+            response.status()
+        ));
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "invalid extraction result".to_string())
+}
+
+/// Keep the existing shortcut's graph-extraction route. The raw payload
+/// never crosses IPC or follows redirects to another server.
+#[tauri::command]
+pub async fn capture_and_extract() -> Result<CaptureSummary, String> {
+    let (screenshot, clipboard, authorization) = read_inputs().await?;
+    let token = brain_server::ensure_local_token()?;
+    let client = capture_client()?;
+    let base_url = brain_server::brain_api_url();
+    capture_policy::run_with_capture_authorization(&authorization, || {
+        post_extraction(&client, &base_url, &token, &screenshot, &clipboard)
+    })
+    .await
+}
+
+pub async fn execute_precipitate() -> Result<Vec<String>, String> {
+    let (screenshot, clipboard, authorization) = read_inputs().await?;
+    // Both paths target the selected embedded Brain. An unrelated loopback
+    // service must not receive the capture or the local API credential.
+    let base_url = brain_server::brain_api_url();
+    let token = brain_server::ensure_local_token()?;
+    let client = capture_client()?;
 
     // Each upload gets a separate lease. If pause/revoke wins after local
     // capture but before this admission point, the HTTP request is never sent.
@@ -139,8 +186,8 @@ pub async fn execute_precipitate() -> Result<Vec<String>, String> {
     })
     .await?;
     let mut jobs = vec![wait_for_job(&client, &base_url, &token, &screen_job).await?];
-    if let Some(text) = clipboard.filter(|value| !value.trim().is_empty()) {
-        let content = STANDARD.encode(text.as_bytes());
+    if !clipboard.trim().is_empty() {
+        let content = STANDARD.encode(clipboard.as_bytes());
         let clipboard_job =
             capture_policy::run_with_capture_authorization(&authorization, || async {
                 submit(
@@ -179,6 +226,40 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    #[tokio::test]
+    async fn shortcut_uses_the_existing_route_and_only_returns_counts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            assert!(request.starts_with("POST /api/graph/extract "));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer synthetic-test"));
+            let body = r#"{"entities":3,"relationships":2,"summary":"internal only"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let counts = post_extraction(
+            &capture_client().unwrap(),
+            &format!("http://{address}"),
+            "synthetic-test",
+            "image",
+            "text",
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            serde_json::to_value(counts).unwrap(),
+            serde_json::json!({"entities":3, "relationships":2})
+        );
     }
 
     #[tokio::test]

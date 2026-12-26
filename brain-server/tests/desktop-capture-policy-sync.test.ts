@@ -82,6 +82,32 @@ const defaults = {
 };
 
 describe('native capture-policy settings synchronization', () => {
+  it('only answers a live capture check for the exact acknowledged and still persisted active policy', async () => {
+    const enabled = JSON.stringify({ behavior: { capturePaused: false, captureBlocklist: ['Mail'] } });
+    let persisted: string | null = enabled;
+    const synchronizer = createCapturePolicySynchronizer({
+      readPersistedSettings: () => persisted,
+      invokeNative, defaults,
+    });
+    expect(synchronizer.canConfirm(1)).toBe(false);
+    expect(await synchronizer.sync()).toBe(true);
+    expect(synchronizer.canConfirm(1)).toBe(true);
+    expect(synchronizer.canConfirm(2)).toBe(false);
+    for (persisted of [null, '{', enabled.replace('Mail', 'Bank'), enabled.replace('false', 'true')]) {
+      expect(synchronizer.canConfirm(1)).toBe(false);
+    }
+    persisted = enabled;
+    ipcHandler = async () => { throw new Error('disconnected'); };
+    const revoke = synchronizer.invalidate();
+    expect(synchronizer.canConfirm(1)).toBe(false);
+    await expect(revoke).rejects.toBeInstanceOf(NativeCaptureRevocationUnconfirmedError);
+    expect(synchronizer.canConfirm(1)).toBe(false);
+    ipcHandler = async () => undefined;
+    persisted = enabled.replace('false', 'true');
+    expect(await synchronizer.sync(true)).toBe(true);
+    expect(synchronizer.canConfirm(2)).toBe(false);
+  });
+
   it('serializes concurrent startup syncs and rereads the latest persisted snapshot', async () => {
     const firstStarted = deferred<IpcMessage>();
     const finishFirst = deferred<void>();
@@ -200,9 +226,9 @@ describe('native capture-policy settings synchronization', () => {
       'sync_capture_policy',
       'invalidate_capture_policy',
     ]);
-    // Tauri v1 rejects invoke promises with the native error payload, which
-    // may be a string rather than a JavaScript Error instance.
-    expect(results[0]).toEqual(expect.any(String));
+    // Preserve Tauri's string rejection in the typed safe-recovery error.
+    expect(results[0]).toBeInstanceOf(CapturePolicyReconfirmationRequiredError);
+    expect(String(results[0])).toContain('fixture native policy rejected');
 
     persisted = JSON.stringify({ behavior: { capturePaused: true, captureBlocklist: ['updated'] } });
     expect(await synchronizer.sync()).toBe(true);

@@ -18,25 +18,15 @@ import { THEMES } from '@/lib/themes';
 import { getDeviceNodeCap } from '@/lib/device';
 import { OMNI_SKILL_CONTENT, OMNI_SKILL_FILENAME } from '@/lib/omni-skill';
 
-// autostart 插件调用。非 Tauri 环境静默降级。
-async function autostartEnable() {
-  try {
-    const { invoke } = await import('@tauri-apps/api/tauri');
-    await invoke('plugin:autostart|enable');
-  } catch {}
-}
-async function autostartDisable() {
-  try {
-    const { invoke } = await import('@tauri-apps/api/tauri');
-    await invoke('plugin:autostart|disable');
-  } catch {}
-}
-async function autostartIsEnabled(): Promise<boolean> {
+import ModalDialog from './ModalDialog';
+import desktopPackage from '../../package.json';
+
+async function autostartIsEnabled(): Promise<boolean | undefined> {
   try {
     const { invoke } = await import('@tauri-apps/api/tauri');
     return await invoke<boolean>('plugin:autostart|is_enabled');
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -77,7 +67,7 @@ export default function SettingsPanel({
     .filter((line) => line.length > 0);
   const captureBlocklistInvalid = captureBlocklistLines.length > 100
     || captureBlocklistLines.some((line) => line.length > 256 || /[\u0000-\u001f\u007f]/.test(line));
-  const captureBlocklistChanged = captureBlocklistLines.join('\n') !== persistedCaptureBlocklist;
+  const captureBlocklistChanged = captureBlocklistDirty && captureBlocklistLines.join('\n') !== persistedCaptureBlocklist;
 
   useEffect(() => {
     if (!captureBlocklistDirty) setCaptureBlocklistDraft(persistedCaptureBlocklist);
@@ -94,7 +84,7 @@ export default function SettingsPanel({
   const [capDraft, setCapDraft] = useState<number | null>(null);
   const { t } = useTranslation();
   const toast = useToast();
-  const { error: capturePolicySyncError, pending: capturePolicySyncPending, retry: retryCapturePolicySync, retrying: retryingCapturePolicySync } = useCapturePolicySyncStatus();
+  const { error: capturePolicySyncError, pending: capturePolicySyncPending } = useCapturePolicySyncStatus();
   const capturePolicyToggle = getCapturePolicyTogglePresentation(
     settings.behavior.capturePaused,
     capturePolicySyncError,
@@ -112,9 +102,6 @@ export default function SettingsPanel({
   const [embeddingReloading, setEmbeddingReloading] = useState(false);
   const [pairCodeInfo, setPairCodeInfo] = useState<{ code: string; lan_ip: string; port: number } | null>(null);
   const [localApiToken, setLocalApiToken] = useState<string | null>(null);
-  const [cliApprovalSession, setCliApprovalSession] = useState<{ expires_at: string; scope: string } | null>(null);
-  const [cliVerificationSession, setCliVerificationSession] = useState<{ expires_at: string; scope: string } | null>(null);
-  const [cliReopenSession, setCliReopenSession] = useState<{ expires_at: string; scope: string } | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<'idle' | 'available' | 'no-update' | 'error'>('idle');
   const [updateVersion, setUpdateVersion] = useState('');
@@ -529,76 +516,173 @@ export default function SettingsPanel({
     }
   };
 
+  const [version, setVersion] = useState(desktopPackage.version);
+  const [autostart, setAutostart] = useState<boolean>();
+  const [confirmEnable, setConfirmEnable] = useState(false);
+  const captureButton = useRef<HTMLButtonElement>(null);
+  const cancelEnable = useRef<HTMLButtonElement>(null);
+  const recoveryButton = useRef<HTMLButtonElement>(null);
+  const restoreCaptureFocus = useRef(false);
+  const [closingDraft, setClosingDraft] = useState(false);
+  const [cliBusy, setCliBusy] = useState(false);
+  const [cliExpiry, setCliExpiry] = useState<Record<string, number>>({});
+  const zh = language === 'zh';
+  const { state } = capturePolicyToggle;
+  const unconfirmed = capturePolicySyncError?.includes('无法确认原生捕获已停止');
+  const captureLabel = state === 'unknown' ? (zh ? '状态未知' : 'Status unknown')
+    : state === 'revoked' ? (zh ? '捕获已撤销' : 'Capture revoked')
+    : t(`settings.privacy_${state}`);
+
+  useEffect(() => {
+    let active = true;
+    void import('@tauri-apps/api/app').then(({ getVersion }) => getVersion())
+      .then(value => { if (active) setVersion(value); }).catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'behavior') return;
+    let active = true;
+    void autostartIsEnabled().then(value => { if (active) setAutostart(value); });
+    return () => { active = false; };
+  }, [activeTab, settings.behavior.startWithSystem]);
+
+  useEffect(() => {
+    if (activeTab !== 'privacy' || state !== 'paused' || captureBlocklistChanged) {
+      setConfirmEnable(false);
+    }
+  }, [activeTab, state, captureBlocklistChanged]);
+
+  useEffect(() => {
+    if (activeTab !== 'privacy') { restoreCaptureFocus.current = false; return; }
+    if (capturePolicySyncPending) return;
+    if (confirmEnable) {
+      restoreCaptureFocus.current = true;
+      cancelEnable.current?.focus();
+    } else if (capturePolicySyncError) {
+      recoveryButton.current?.focus();
+    } else if (restoreCaptureFocus.current) {
+      captureButton.current?.focus();
+      restoreCaptureFocus.current = false;
+    }
+  }, [activeTab, confirmEnable, capturePolicySyncError, capturePolicySyncPending]);
+
+  function dismiss() {
+    if (confirmEnable) { setConfirmEnable(false); return; }
+    if (captureBlocklistChanged) {
+      setActiveTab('privacy');
+      setClosingDraft(true);
+      return;
+    }
+    onClose();
+  }
+
+  function discardDraft() {
+    setCaptureBlocklistDraft(persistedCaptureBlocklist);
+    setCaptureBlocklistDirty(false);
+    setClosingDraft(false);
+  }
+
+  async function saveBlocklist() {
+    const saved = await onUpdateBehavior({ captureBlocklist: captureBlocklistLines });
+    if (!saved) return;
+    setCaptureBlocklistDirty(false);
+    setClosingDraft(false);
+    toast.success(t('settings.privacy_saved'));
+    if (closingDraft) onClose();
+  }
+
+  const permissions = [
+    { command: 'enable_cli_approvals', name: zh ? '审批计划' : 'Approve plans',
+      note: zh ? '仅允许审批，不允许执行。' : 'Approval only. Cannot execute a plan.' },
+    { command: 'enable_cli_verification', name: zh ? '核对结果' : 'Verify results',
+      note: zh ? '只读核对，不能写入。' : 'Read-only verification. No writes.' },
+    { command: 'enable_cli_reopen', name: zh ? '重新评估' : 'Reopen a decision',
+      note: zh ? '仅创建新判断，不能执行或撤销操作。' : 'Creates a new judgment. Cannot execute or undo an action.' },
+  ] as const;
+
+  useEffect(() => {
+    const times = Object.values(cliExpiry);
+    if (!times.length) return;
+    const timer = setTimeout(() => {
+      setCliExpiry(current => Object.fromEntries(Object.entries(current).filter(([, end]) => end > Date.now())));
+    }, Math.max(0, Math.min(...times) - Date.now()));
+    return () => clearTimeout(timer);
+  }, [cliExpiry]);
+
+  async function changeCliPermission(command: typeof permissions[number]['command'] | 'disable_cli_approvals') {
+    setCliBusy(true);
+    try {
+      const { invoke } = await import('@tauri-apps/api/tauri');
+      if (command === 'disable_cli_approvals') {
+        await invoke('disable_cli_approvals');
+        setCliExpiry({});
+        toast.success(zh ? '已清除本机命令行授权' : 'Local command-line permissions cleared');
+      } else {
+        const session = await invoke<{ expires_at: string }>(command);
+        const expires = Date.parse(session.expires_at);
+        if (!Number.isFinite(expires)) throw new Error('Missing expiration');
+        setCliExpiry(current => ({ ...current, [command]: expires }));
+        toast.success(zh ? '已临时授权，有效期 5 分钟' : 'Permission granted for 5 minutes');
+      }
+    } catch {
+      toast.error(zh ? '无法确认授权变更，请检查本地服务后重试' : 'Permission change unconfirmed. Check the local service and retry.');
+    } finally {
+      setCliBusy(false);
+    }
+  }
+
   const tabs = [
     { id: 'shortcuts' as Tab, icon: <Keyboard className="w-4 h-4" />, label: t('settings.shortcuts') },
+    { id: 'privacy' as Tab, icon: <Shield className="w-4 h-4" />, label: t('settings.privacy_title') },
     { id: 'appearance' as Tab, icon: <Palette className="w-4 h-4" />, label: t('settings.appearance') },
     { id: 'behavior' as Tab, icon: <Sliders className="w-4 h-4" />, label: t('settings.behavior') },
     { id: 'llm' as Tab, icon: <Globe className="w-4 h-4" />, label: t('settings.llm_provider') },
     { id: 'data' as Tab, icon: <DatabaseIcon className="w-4 h-4" />, label: t('settings.data') },
     { id: 'mcp' as Tab, icon: <Share2 className="w-4 h-4" />, label: t('settings.mcp_tab') },
-    { id: 'diagnostics' as Tab, icon: <Activity className="w-4 h-4" />, label: t('settings.diagnostics'), badge: 'Advanced' },
-    { id: 'privacy' as Tab, icon: <Shield className="w-4 h-4" />, label: t('settings.privacy_title') },
+    { id: 'diagnostics' as Tab, icon: <Activity className="w-4 h-4" />, label: t('settings.diagnostics') },
     { id: 'about' as Tab, icon: <Info className="w-4 h-4" />, label: t('settings.about') },
   ];
-
-  // 启动时以 OS 实际状态对账
-  useEffect(() => {
-    (async () => {
-      const osEnabled = await autostartIsEnabled();
-      if (osEnabled !== settings.behavior.startWithSystem) {
-        onUpdateBehavior({ startWithSystem: osEnabled });
-      }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   const categories = [...new Set(settings.keyboardShortcuts.map(s => s.category))];
 
   return (
-    <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center">
-      <div className="bg-[#0a0b12]/95 w-full max-w-4xl max-h-[85vh] flex flex-col overflow-hidden rounded-xl border border-white/10">
-        {/* 头部 */}
-        <div className="flex items-center justify-between p-4 border-b border-white/10">
+    <div className="fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-2 sm:p-4">
+      <ModalDialog active titleId="settings-panel-title" onDismiss={dismiss}
+        className="bg-[#0a0b12] w-full max-w-4xl h-[min(780px,90dvh)] max-sm:h-full min-h-0 flex flex-col overflow-hidden rounded-xl border border-white/10">
+        <div className="flex shrink-0 items-center justify-between p-2 pl-4 sm:p-4 border-b border-white/10">
           <div className="flex items-center gap-3">
-            <h2 className="text-xl font-bold text-white">{t('settings.title')}</h2>
-            <div className="px-2 py-1 bg-cyan-900/30 border border-cyan-800 rounded text-xs text-cyan-400">
-              v0.1.0
-            </div>
+            <h2 id="settings-panel-title" className="text-lg font-semibold text-white">{t('settings.title')}</h2>
+            <span className="text-xs text-slate-400">v{version}</span>
           </div>
-          <button
-            onClick={onClose}
-            className="text-gray-400 hover:text-white hover:bg-white/10 rounded-full p-2 transition-colors"
-          >
+          <button type="button" onClick={dismiss} aria-label={t('settings.close')}
+            className="text-gray-400 hover:text-white hover:bg-white/10 rounded-full p-2 transition-colors">
             <X className="w-5 h-5" />
           </button>
         </div>
 
+        <select aria-label={zh ? '设置分类' : 'Settings category'} value={activeTab} data-testid="settings-category"
+          className="sm:hidden mx-3 mt-3 shrink-0 rounded-lg bg-slate-900 px-3 py-2 border border-white/15 text-sm text-white"
+          onChange={e => setActiveTab(e.target.value as Tab)}>
+          {tabs.map(tab => <option key={tab.id} value={tab.id}>{tab.label}</option>)}
+        </select>
         <div className="flex flex-1 min-h-0 overflow-hidden">
-          {/* 侧边栏 */}
-          <div className="w-48 min-h-0 shrink-0 overflow-y-auto border-r border-white/5 p-2 bg-[#0a0b12]">
-            {tabs.map((tab) => (
-              <button
-                key={tab.id}
+          <div className="hidden sm:block w-44 min-h-0 shrink-0 overflow-y-auto border-r border-white/5 p-2">
+            {tabs.map(tab => (
+              <button key={tab.id} type="button" data-testid={`settings-tab-${tab.id}`}
+                aria-current={activeTab === tab.id ? 'page' : undefined}
                 onClick={() => setActiveTab(tab.id)}
-                className={`w-full flex items-center gap-2 px-3 py-2.5 rounded-lg transition-colors text-left ${
+                className={`w-full flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm transition-colors text-left border ${
                   activeTab === tab.id
-                    ? 'bg-cyan-900/40 text-cyan-400 border border-cyan-800'
-                    : 'text-gray-400 hover:text-white hover:bg-white/5'
-                }`}
-              >
+                    ? 'bg-cyan-900/40 text-cyan-300 border-cyan-800'
+                    : 'border-transparent text-slate-300 hover:text-white hover:bg-white/5'
+                }`}>
                 {tab.icon}
                 <span className="font-medium">{tab.label}</span>
-                {(tab as any).badge && (
-                  <span className="text-[9px] px-1.5 py-0.5 bg-white/5 border border-white/10 rounded text-gray-500">
-                    {(tab as any).badge}
-                  </span>
-                )}
               </button>
             ))}
           </div>
-
-          {/* 内容区域 */}
-          <div className="flex-1 min-h-0 overflow-y-auto p-6">
+          <div key={activeTab} className="flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain p-3 sm:p-6">
             {activeTab === 'shortcuts' && (
               <div className="space-y-6">
                 <div className="flex items-center justify-between">
@@ -876,7 +960,7 @@ export default function SettingsPanel({
                       key: 'startWithSystem',
                       name: t('settings.start_with_system'),
                       description: t('settings.start_with_system_desc'),
-                      value: settings.behavior.startWithSystem,
+                      value: autostart ?? settings.behavior.startWithSystem,
                     },
                   ].map((item) => {
                     return (
@@ -891,22 +975,19 @@ export default function SettingsPanel({
                           <div className="text-xs text-gray-500">{item.description}</div>
                         </div>
                         <button
-                          onClick={() => {
-                            const newValue = !settings.behavior[item.key as keyof AppSettings['behavior']];
-                            onUpdateBehavior({ [item.key]: newValue });
-                            if (item.key === 'startWithSystem') {
-                              newValue ? autostartEnable() : autostartDisable();
-                            }
+                          aria-label={item.name}
+                          aria-pressed={item.value}
+                          onClick={async () => {
+                            const saved = await onUpdateBehavior({ [item.key]: !item.value });
+                            if (saved && item.key === 'startWithSystem') setAutostart(await autostartIsEnabled());
                           }}
-                          className={`w-14 h-7 rounded-full transition-colors relative ${
-                            settings.behavior[item.key as keyof AppSettings['behavior']]
-                              ? 'bg-cyan-600'
-                              : 'bg-gray-700'
+                          className={`w-14 shrink-0 h-7 rounded-full transition-colors relative ${
+                            item.value ? 'bg-cyan-600' : 'bg-gray-700'
                           }`}
                         >
                           <div
                             className={`absolute top-1 left-1 w-5 h-5 bg-white rounded-full transition-transform ${
-                              settings.behavior[item.key as keyof AppSettings['behavior']]
+                              item.value
                                 ? 'transform translate-x-7'
                                 : ''
                             }`}
@@ -978,6 +1059,7 @@ export default function SettingsPanel({
                   </div>
                   <button
                     onClick={() => {
+                      if (captureBlocklistChanged) { dismiss(); return; }
                       onUpdateBehavior({ onboarded: false });
                       onClose();
                     }}
@@ -1247,7 +1329,7 @@ export default function SettingsPanel({
                       ) : (
                         <ChevronRight className="w-4 h-4" />
                       )}
-                      <span className="font-medium">Advanced</span>
+                      <span className="font-medium">{zh ? '高级设置' : 'Advanced'}</span>
                     </button>
                   </div>
 
@@ -1341,285 +1423,137 @@ export default function SettingsPanel({
             )}
 
             {activeTab === 'privacy' && (
-              <div className="space-y-6">
-                <div>
-                  <h3 className="text-lg font-semibold text-white">{t('settings.privacy_title')}</h3>
-                  <p className="text-xs text-gray-400 mt-1">{t('settings.privacy_pause_desc')}</p>
-                </div>
-
-                {capturePolicySyncPending && (
-                  <div role="status" aria-live="polite" className="rounded-lg border border-cyan-700/50 bg-cyan-950/30 p-3 text-xs text-cyan-100">
-                    {language === 'zh'
-                      ? '正在由本机确认隐私设置；确认前不要认为暂停或恢复已生效，已开始的操作可能仍在收尾。'
-                      : 'The native privacy policy is being confirmed. Until it completes, do not assume pause or resume took effect; an already-started action may still be finishing.'}
+              <div className="space-y-5" data-testid="privacy-settings">
+                <section className="rounded-xl border border-white/10 bg-white/[.035] p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-semibold text-white">{t('settings.privacy_capture')}</h3>
+                    <span role="status" data-testid="capture-policy-state" data-state={state}
+                      className={`rounded-full border px-2.5 py-1 text-xs font-medium ${
+                        capturePolicySyncError ? 'border-amber-600/60 bg-amber-900/20 text-amber-200'
+                          : state === 'active' ? 'border-cyan-600/50 bg-cyan-900/20 text-cyan-200'
+                          : 'border-slate-600 bg-slate-800 text-slate-200'
+                      }`}>
+                      <span data-testid={state === 'revoked' || state === 'unknown' ? `capture-policy-toggle-${state}` : undefined}>
+                        {captureLabel}
+                      </span>
+                    </span>
                   </div>
-                )}
-
-                {capturePolicySyncError && (
-                  <div
-                    role="alert"
-                    aria-live="assertive"
-                    aria-atomic="true"
-                    className="flex items-start gap-3 rounded-lg border border-amber-700/70 bg-amber-950/40 p-4 text-amber-100"
-                  >
-                    <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" aria-hidden="true" />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium">
-                        {language === 'zh'
-                          ? '隐私策略未能同步到本机硬件监听器。'
-                          : 'Privacy settings could not be synced to the native hardware listener.'}
-                      </p>
-                      <p className="mt-1 text-xs text-amber-200/80">
-                        {capturePolicySyncError.includes('无法确认原生捕获已停止')
-                          ? language === 'zh'
-                            ? '无法确认原生捕获已停止；请立即停止捕获并退出应用。'
-                            : 'Native capture may still be active. Stop capture and exit the app now.'
-                          : capturePolicyNeedsSafeRecovery
-                            ? language === 'zh'
-                              ? '本机捕获保持撤销；此前的隐私设置未能保存或确认。请先保存“保持暂停”，再单独选择是否恢复。'
-                              : 'Native capture remains revoked because the privacy change was not saved or confirmed. Save with capture paused before separately choosing whether to resume.'
-                          : language === 'zh'
-                            ? '捕获保持拒绝，直到隐私策略同步成功。'
-                            : 'Capture remains blocked until the privacy policy synchronization succeeds.'}
-                      </p>
-                      {capturePolicySyncError.includes('无法确认原生捕获已停止') ? (
-                        <button
-                          type="button"
-                          data-testid="capture-policy-exit-on-unknown"
-                          onClick={async () => {
-                            try {
-                              const { invoke } = await import('@tauri-apps/api/tauri');
-                              await invoke('quit_app');
-                            } catch (error) {
-                              toast.error(language === 'zh' ? '无法安全退出 Omni-Context' : 'Unable to exit Omni-Context safely', String(error));
-                            }
+                  {capturePolicySyncError ? (
+                    <div role="alert" className="space-y-3 text-sm leading-relaxed text-amber-200">
+                      <p>{unconfirmed
+                        ? (zh ? '无法确认本机捕获已停止。请停止使用捕获功能，退出应用后重试。' : 'Capture may still be active. Stop using capture, exit the app and retry.')
+                        : capturePolicyNeedsSafeRecovery
+                          ? (zh ? '设置未能保存或确认，已阻止捕获。请先保存为暂停，再决定是否启用。' : 'Settings could not be saved or confirmed. Capture is blocked. Save as paused before enabling it again.')
+                          : (zh ? '无法确认隐私设置。请先将捕获保存为暂停。' : 'Privacy settings are unconfirmed. Save as paused first.')}</p>
+                      <div className="flex flex-wrap gap-2">
+                        {unconfirmed && (
+                          <button type="button" data-testid="capture-policy-exit-on-unknown"
+                            onClick={async () => {
+                              try {
+                                const { invoke } = await import('@tauri-apps/api/tauri');
+                                await invoke('quit_app');
+                              } catch {
+                                toast.error(zh ? '请从托盘菜单退出 Omni-Context' : 'Quit Omni-Context from the tray menu.');
+                              }
+                            }}
+                            className="rounded-lg border border-red-500/70 px-3 py-2 text-red-100 hover:bg-red-900/40">
+                            {zh ? '退出应用' : 'Quit app'}
+                          </button>
+                        )}
+                        <button ref={recoveryButton} type="button" data-testid="capture-policy-save-paused-recovery"
+                          disabled={capturePolicySyncPending} aria-busy={capturePolicySyncPending}
+                          onClick={() => {
+                            restoreCaptureFocus.current = true;
+                            void onUpdateBehavior({ capturePaused: true });
                           }}
-                          className="mt-3 inline-flex items-center gap-2 rounded-md border border-red-500/80 px-3 py-1.5 text-xs font-medium text-red-50 hover:bg-red-950/70"
-                        >
-                          {language === 'zh' ? '退出 Omni-Context' : 'Exit Omni-Context'}
-                        </button>
-                      ) : capturePolicyNeedsSafeRecovery ? (
-                        <button
-                          type="button"
-                          onClick={() => void onUpdateBehavior({ capturePaused: true })}
-                          disabled={capturePolicySyncPending}
-                          aria-busy={capturePolicySyncPending}
-                          data-testid="capture-policy-save-paused-recovery"
-                          className="mt-3 inline-flex items-center gap-2 rounded-md border border-amber-500/80 px-3 py-1.5 text-xs font-medium text-amber-50 hover:bg-amber-900/60 disabled:cursor-wait disabled:opacity-60"
-                        >
-                          {capturePolicySyncPending
-                            ? (language === 'zh' ? '正在保存并保持暂停…' : 'Saving with capture paused…')
-                            : (language === 'zh' ? '保存并保持暂停' : 'Save and keep capture paused')}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => void retryCapturePolicySync()}
-                          disabled={retryingCapturePolicySync}
-                          aria-busy={retryingCapturePolicySync}
-                          className="mt-3 inline-flex items-center gap-2 rounded-md border border-amber-600/70 px-3 py-1.5 text-xs font-medium text-amber-100 hover:bg-amber-900/50 disabled:cursor-wait disabled:opacity-60"
-                        >
-                          <RefreshCw className={`h-3.5 w-3.5 ${retryingCapturePolicySync ? 'animate-spin' : ''}`} aria-hidden="true" />
-                          {retryingCapturePolicySync
-                            ? (language === 'zh' ? '正在重试…' : 'Retrying…')
-                            : (language === 'zh' ? '重试同步' : 'Retry sync')}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                <div className="space-y-4">
-                  <div className="p-4 bg-cyan-950/20 rounded-lg border border-cyan-800/50 space-y-3">
-                    <div>
-                      <div className="text-white font-medium">CLI approvals</div>
-                      <div className="text-xs text-gray-400 mt-1">Scope: approve only · Expires in: 5 minutes · Execution: NOT enabled</div>
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <button
-                        onClick={async () => {
-                          try {
-                            const { invoke } = await import('@tauri-apps/api/tauri');
-                            const session = await invoke<{ expires_at: string; scope: string }>('enable_cli_approvals');
-                            setCliApprovalSession(session);
-                            toast.success('CLI approvals enabled for 5 minutes');
-                          } catch (e) { toast.error('Unable to enable CLI approvals', String(e)); }
-                        }}
-                        className="px-3 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-sm"
-                      >Enable CLI approvals</button>
-                      <button
-                        onClick={async () => {
-                          try {
-                            const { invoke } = await import('@tauri-apps/api/tauri');
-                            await invoke('disable_cli_approvals');
-                            setCliApprovalSession(null);
-                            toast.success('CLI approvals disabled');
-                          } catch (e) { toast.error('Unable to disable CLI approvals', String(e)); }
-                        }}
-                        className="px-3 py-2 rounded-lg border border-white/10 text-gray-300 hover:bg-white/5 text-sm"
-                      >Disable</button>
-                    </div>
-                    {cliApprovalSession && <div className="text-xs text-emerald-400">Enabled until {new Date(cliApprovalSession.expires_at).toLocaleTimeString()}</div>}
-                  </div>
-
-                  <div className="p-4 bg-violet-950/20 rounded-lg border border-violet-800/50 space-y-3">
-                    <div>
-                      <div className="text-white font-medium">CLI verification</div>
-                      <div className="text-xs text-gray-400 mt-1">Scope: verify only · Expires in: 5 minutes · Read-back only, no writes</div>
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <button
-                        onClick={async () => {
-                          try {
-                            const { invoke } = await import('@tauri-apps/api/tauri');
-                            const session = await invoke<{ expires_at: string; scope: string }>('enable_cli_verification');
-                            setCliVerificationSession(session);
-                            toast.success('CLI verification enabled for 5 minutes');
-                          } catch (e) { toast.error('Unable to enable CLI verification', String(e)); }
-                        }}
-                        className="px-3 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-sm"
-                      >Enable CLI verification</button>
-                      <button
-                        onClick={async () => {
-                          try {
-                            const { invoke } = await import('@tauri-apps/api/tauri');
-                            await invoke('disable_cli_verification');
-                            setCliVerificationSession(null);
-                            toast.success('CLI verification disabled');
-                          } catch (e) { toast.error('Unable to disable CLI verification', String(e)); }
-                        }}
-                        className="px-3 py-2 rounded-lg border border-white/10 text-gray-300 hover:bg-white/5 text-sm"
-                      >Disable</button>
-                    </div>
-                    {cliVerificationSession && <div className="text-xs text-emerald-400">Enabled until {new Date(cliVerificationSession.expires_at).toLocaleTimeString()}</div>}
-                  </div>
-
-                  <div className="p-4 bg-cyan-950/20 rounded-lg border border-cyan-800/50 space-y-3">
-                    <div>
-                      <div className="text-white font-medium">CLI reopen</div>
-                      <div className="text-xs text-gray-400 mt-1">Scope: reopen only · Expires in: 5 minutes · Creates a new judgment, never executes or undoes an action</div>
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <button
-                        onClick={async () => {
-                          try {
-                            const { invoke } = await import('@tauri-apps/api/tauri');
-                            const session = await invoke<{ expires_at: string; scope: string }>('enable_cli_reopen');
-                            setCliReopenSession(session);
-                            toast.success('CLI reopen enabled for 5 minutes');
-                          } catch (e) { toast.error('Unable to enable CLI reopen', String(e)); }
-                        }}
-                        className="px-3 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-sm"
-                      >Enable CLI reopen</button>
-                      <button
-                        onClick={async () => {
-                          try {
-                            const { invoke } = await import('@tauri-apps/api/tauri');
-                            await invoke('disable_cli_reopen');
-                            setCliReopenSession(null);
-                            toast.success('CLI reopen disabled');
-                          } catch (e) { toast.error('Unable to disable CLI reopen', String(e)); }
-                        }}
-                        className="px-3 py-2 rounded-lg border border-white/10 text-gray-300 hover:bg-white/5 text-sm"
-                      >Disable</button>
-                    </div>
-                    {cliReopenSession && <div className="text-xs text-emerald-400">Enabled until {new Date(cliReopenSession.expires_at).toLocaleTimeString()}</div>}
-                  </div>
-
-                  {/* 暂停抓取 */}
-                  <div className="p-4 bg-black/20 rounded-lg border border-white/5 flex items-center justify-between">
-                    <div>
-                      <div className="text-white font-medium">{t('settings.privacy_pause')}</div>
-                      <div className="text-xs text-gray-500">{t('settings.privacy_pause_desc')}</div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {(capturePolicyToggle.state === 'unknown' || capturePolicyToggle.state === 'revoked') && (
-                        <span
-                          role="status"
-                          data-testid={capturePolicyToggle.state === 'revoked' ? 'capture-policy-toggle-revoked' : 'capture-policy-toggle-unknown'}
-                          className="rounded-md border border-gray-500/70 bg-gray-800 px-2 py-1 text-xs text-gray-200"
-                        >
-                          {capturePolicyToggle.state === 'revoked'
-                            ? (language === 'zh' ? '捕获已撤销' : 'Capture revoked')
-                            : (language === 'zh' ? '状态未知' : 'Status unknown')}
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        data-testid="capture-policy-toggle"
-                        onClick={() => {
-                          if (!capturePolicyToggle.disabled) {
-                            onUpdateBehavior({ capturePaused: !settings.behavior.capturePaused });
-                          }
-                        }}
-                        disabled={capturePolicyToggle.disabled}
-                        aria-label={capturePolicyToggle.state === 'unknown'
-                          ? (language === 'zh' ? '捕获状态未知' : 'Capture state unknown')
-                          : capturePolicyToggle.state === 'revoked'
-                            ? (language === 'zh' ? '捕获已撤销；隐私设置未保存' : 'Capture revoked; privacy setting was not saved')
-                            : `${language === 'zh' ? '暂停捕获' : 'Pause capture'}: ${capturePolicyToggle.state}`}
-                        {...('pressed' in capturePolicyToggle ? { 'aria-pressed': capturePolicyToggle.pressed } : {})}
-                        className={`relative h-7 w-14 rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-80 ${
-                          capturePolicyToggle.state === 'unknown' || capturePolicyToggle.state === 'revoked'
-                            ? 'cursor-not-allowed border border-gray-500/70 bg-gray-700'
-                            : capturePolicyToggle.state === 'paused' ? 'bg-amber-600' : 'bg-gray-700'
-                        }`}
-                      >
-                        <span
-                          aria-hidden="true"
-                          className={`absolute left-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-white text-xs font-semibold text-gray-700 transition-transform ${
-                            capturePolicyToggle.state === 'paused'
-                              ? 'translate-x-7'
-                            : capturePolicyToggle.state === 'unknown' || capturePolicyToggle.state === 'revoked' ? 'translate-x-[14px]' : ''
-                          }`}
-                        >
-                          {capturePolicyToggle.state === 'unknown' ? '?' : capturePolicyToggle.state === 'revoked' ? '!' : null}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* 敏感应用排除列表 */}
-                  <div className="p-4 bg-black/20 rounded-lg border border-white/5 space-y-3">
-                    <div>
-                      <div className="text-white font-medium">{t('settings.privacy_blocklist_label')}</div>
-                      <div className="text-xs text-gray-500 mt-1">{t('settings.privacy_blocklist_hint')}</div>
-                    </div>
-                    <textarea
-                      className="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-cyan-500 font-mono min-h-[180px] resize-y"
-                      disabled={capturePolicyToggle.disabled}
-                      value={captureBlocklistDraft}
-                      onChange={(e) => {
-                        setCaptureBlocklistDraft(e.target.value);
-                        setCaptureBlocklistDirty(true);
-                      }}
-                      placeholder={t('settings.privacy_blocklist_placeholder')}
-                    />
-                    {captureBlocklistInvalid && (
-                      <p role="alert" className="text-xs text-amber-300">
-                        {t('settings.privacy_blocklist_invalid')}
-                      </p>
-                    )}
-                    {captureBlocklistChanged && (
-                      <div className="flex justify-end">
-                        <button
-                          type="button"
-                          disabled={capturePolicyToggle.disabled || captureBlocklistInvalid}
-                          onClick={async () => {
-                            const saved = await onUpdateBehavior({ captureBlocklist: captureBlocklistLines });
-                            if (saved) {
-                              setCaptureBlocklistDraft(captureBlocklistLines.join('\n'));
-                              setCaptureBlocklistDirty(false);
-                            }
-                          }}
-                          className="rounded-md bg-cyan-700 px-3 py-2 text-xs font-medium text-white hover:bg-cyan-600 disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          {t('settings.privacy_blocklist_save')}
+                          className="rounded-lg border border-amber-500/70 px-3 py-2 hover:bg-amber-900/40 disabled:opacity-50">
+                          {capturePolicySyncPending ? t('settings.privacy_pending') : (zh ? '保存并保持暂停' : 'Save and keep capture paused')}
                         </button>
                       </div>
-                    )}
+                    </div>
+                  ) : (
+                    <>
+                      <p className="text-sm text-slate-300 leading-relaxed" id="capture-policy-description">
+                        {state === 'pending'
+                          ? (zh ? '正在等待本机确认，请暂时不要使用捕获。' : 'Wait for confirmation before using capture.')
+                          : confirmEnable ? t('settings.privacy_warning')
+                          : state === 'paused' ? t('settings.privacy_pause_desc') : t('settings.privacy_active_desc')}
+                      </p>
+                      {confirmEnable && state === 'paused' ? (
+                        <div className="flex flex-wrap gap-2">
+                          <button type="button" ref={cancelEnable} onClick={() => setConfirmEnable(false)}
+                            className="rounded-lg border border-white/15 px-4 py-2 text-sm text-slate-200 hover:bg-white/10">
+                            {zh ? '保持暂停' : 'Keep paused'}
+                          </button>
+                          <button type="button" data-testid="capture-policy-confirm-enable" disabled={captureBlocklistChanged}
+                            onClick={() => {
+                              setConfirmEnable(false);
+                              void onUpdateBehavior({ capturePaused: false });
+                            }}
+                            className="rounded-lg bg-cyan-700 hover:bg-cyan-600 px-4 py-2 text-sm text-white disabled:opacity-50">
+                            {zh ? '确认启用' : 'Confirm and enable'}
+                          </button>
+                        </div>
+                      ) : (
+                        <button type="button" ref={captureButton} data-testid="capture-policy-toggle" aria-describedby="capture-policy-description"
+                          disabled={capturePolicyToggle.disabled || (state === 'paused' && captureBlocklistChanged)}
+                          onClick={() => {
+                            if (state === 'active') {
+                              restoreCaptureFocus.current = true;
+                              void onUpdateBehavior({ capturePaused: true });
+                            }
+                            if (state === 'paused') setConfirmEnable(true);
+                          }}
+                          className="rounded-lg border border-cyan-600/70 bg-cyan-900/25 px-4 py-2 text-sm font-medium text-cyan-100 hover:bg-cyan-800/40 disabled:opacity-50">
+                          {state === 'pending' ? t('settings.privacy_pending') : t(state === 'active' ? 'settings.privacy_stop' : 'settings.privacy_resume')}
+                        </button>
+                      )}
+                    </>
+                  )}
+                </section>
+
+                <section className="space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <label className="font-medium text-white" htmlFor="capture-blocklist">{t('settings.privacy_blocklist_label')}</label>
+                    <span className="text-xs text-slate-400 tabular-nums">{captureBlocklistLines.length} / 100</span>
                   </div>
-                </div>
+                  <p className="text-xs leading-relaxed text-slate-400" id="capture-blocklist-note">{t('settings.privacy_blocklist_hint')}</p>
+                  <textarea id="capture-blocklist" data-testid="capture-blocklist" rows={6}
+                    aria-describedby="capture-blocklist-note" aria-invalid={captureBlocklistInvalid}
+                    className="block w-full min-h-24 resize-y bg-black/30 border border-white/15 rounded-lg px-3 py-2 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+                    disabled={capturePolicyToggle.disabled} value={captureBlocklistDraft}
+                    onChange={e => {
+                      setCaptureBlocklistDraft(e.target.value);
+                      setCaptureBlocklistDirty(true);
+                      setClosingDraft(false);
+                    }}
+                    spellCheck={false} placeholder={t('settings.privacy_blocklist_placeholder')}
+                  />
+                  {captureBlocklistInvalid && <p role="alert" className="text-xs text-amber-300">{t('settings.privacy_blocklist_invalid')}</p>}
+                </section>
+
+                <details className="border-t border-white/10 pt-4 text-sm">
+                  <summary className="cursor-pointer text-slate-300 hover:text-white">{t('settings.privacy_advanced')}</summary>
+                  <p className="mt-3 text-xs text-slate-400">
+                    {zh ? '仅供使用命令行工具的人。每项授权 5 分钟后失效，不能代替执行授权。' : 'For command-line tools only. Each grant expires after 5 minutes and cannot authorize execution.'}
+                  </p>
+                  {permissions.map(({ command, name, note }) => (
+                    <div key={command} className="flex flex-wrap gap-3 items-center justify-between border-b border-white/5 py-3">
+                      <div>
+                        <p className="text-slate-200">{name}</p>
+                        <p className="text-xs mt-1 text-slate-400">{note}</p>
+                        {cliExpiry[command] && <p className="text-xs mt-1 text-cyan-300">{zh ? '授权截止 ' : 'Granted until '}{new Date(cliExpiry[command]).toLocaleTimeString()}</p>}
+                      </div>
+                      <button type="button" disabled={cliBusy} aria-label={name + (zh ? '，授权 5 分钟' : ', allow for 5 minutes')}
+                        className="rounded-lg border border-white/15 px-3 py-2 text-slate-200 hover:bg-white/10 disabled:opacity-50"
+                        onClick={() => void changeCliPermission(command)}>{zh ? '授权 5 分钟' : 'Allow for 5 min'}</button>
+                    </div>
+                  ))}
+                  <button type="button" disabled={cliBusy} onClick={() => void changeCliPermission('disable_cli_approvals')}
+                    className="mt-3 rounded-lg border border-amber-600/60 px-3 py-2 text-amber-200 disabled:opacity-50">
+                    {zh ? '撤销全部命令行授权' : 'Revoke all command-line permissions'}
+                  </button>
+                </details>
               </div>
             )}
 
@@ -1638,7 +1572,7 @@ export default function SettingsPanel({
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="px-2 py-1 bg-cyan-900/30 border border-cyan-800 rounded text-xs text-cyan-400 font-mono">
-                        v0.1.0
+                        v{version}
                       </span>
                     </div>
                   </div>
@@ -1682,7 +1616,7 @@ export default function SettingsPanel({
                       Omni-Context - {t('app.subtitle')}
                     </p>
                     <p className="text-xs text-gray-500">
-                      {t('settings.version')}: v0.1.0
+                      {t('settings.version')}: v{version}
                     </p>
                   </div>
                 </div>
@@ -2153,21 +2087,45 @@ export default function SettingsPanel({
           </div>
         </div>
 
-        {/* 底部：设置在每次修改时已通过 useSettings 自动持久化，
-             这里只保留单一的"完成"按钮，避免 Save / Close 看起来是两种语义。 */}
-        <div className="flex items-center justify-between gap-3 p-4 border-t border-white/10 bg-black/20">
-          <span className="text-xs text-gray-500">
-            {t('settings.autosaved')}
-          </span>
-          <button
-            onClick={onClose}
-            className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg flex items-center gap-2 transition-colors"
-          >
-            <Check className="w-4 h-4" />
-            {t('settings.done')}
-          </button>
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 p-3 sm:px-5 border-t border-white/10 bg-black/20">
+          {captureBlocklistChanged ? (
+            <>
+              <span role="status" className="flex-1 basis-44 text-xs text-amber-200">
+                {closingDraft
+                  ? (zh ? '排除列表尚未保存。保存或放弃修改后关闭。' : 'Save or discard changes to close settings.')
+                  : state === 'active' ? (zh ? '排除列表尚未生效，仍在使用旧规则。' : 'Unsaved exclusions. Previous rules still apply.')
+                  : t('settings.privacy_unsaved')}
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" data-testid="capture-discard" disabled={capturePolicySyncPending}
+                  onClick={() => { discardDraft(); if (closingDraft) onClose(); }}
+                  className="text-sm px-2 py-2 text-slate-300 hover:text-white disabled:opacity-50">
+                  {t('settings.privacy_discard')}
+                </button>
+                <button type="button" data-testid="capture-blocklist-save"
+                  onClick={() => void saveBlocklist()} disabled={capturePolicyToggle.disabled || captureBlocklistInvalid}
+                  className="rounded-lg px-3 py-2 text-sm text-white bg-cyan-700 hover:bg-cyan-600 disabled:opacity-50">
+                  {t('settings.privacy_blocklist_save')}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <span className="text-xs text-slate-400">
+                {capturePolicySyncError ? (zh ? '隐私设置需确认' : 'Privacy settings need attention')
+                  : capturePolicySyncPending ? t('settings.privacy_pending')
+                  : activeTab === 'privacy' ? (zh ? '设置已在本机确认' : 'Settings confirmed on this device')
+                  : t('settings.autosaved')}
+              </span>
+              <button type="button" onClick={dismiss}
+                className="px-4 py-2 text-sm bg-cyan-700 hover:bg-cyan-600 text-white rounded-lg flex items-center gap-2 transition-colors">
+                <Check className="w-4 h-4" />
+                {t('settings.done')}
+              </button>
+            </>
+          )}
         </div>
-      </div>
+      </ModalDialog>
     </div>
   );
 }

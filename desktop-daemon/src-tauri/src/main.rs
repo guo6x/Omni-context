@@ -37,9 +37,8 @@ pub static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
 // This flag prevents the monitor from racing an intentional full shutdown.
 pub static APP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
-// Reuse the Brain's explicit low-resource evaluation opt-in. This only keeps
-// a controlled native observation from taking focus/global shortcuts; it does
-// not change capture policy, authorization, or ordinary desktop startup.
+// Controlled observations must not claim global shortcuts, show windows,
+// or access the host foreground. Normal desktop startup is unchanged.
 pub(crate) fn low_resource_evaluation_enabled(value: Option<&str>) -> bool {
     value == Some("1")
 }
@@ -51,6 +50,8 @@ fn configure_evaluation_windows(
     if low_resource_evaluation_enabled(evaluation_mode) {
         for window in windows.iter_mut().filter(|window| window.label == "main") {
             window.focus = false;
+            window.visible = false;
+            window.skip_taskbar = true;
         }
     }
 }
@@ -91,7 +92,7 @@ async fn main() {
     let open_data = CustomMenuItem::new("open_data".to_string(), "打开数据目录");
     let open_logs = CustomMenuItem::new("open_logs".to_string(), "打开日志目录");
     let settings = CustomMenuItem::new("settings".to_string(), "设置...");
-    let pause_capture = CustomMenuItem::new("pause_capture".to_string(), "暂停抓取");
+    let pause_capture = CustomMenuItem::new("pause_capture".to_string(), "暂停捕获");
     let quit = CustomMenuItem::new("quit".to_string(), "退出 Omni-Context");
 
     let tray_menu = SystemTrayMenu::new()
@@ -109,9 +110,17 @@ async fn main() {
 
     let system_tray = SystemTray::new()
         .with_menu(tray_menu)
-        .with_tooltip("Omni-Context");
+        .with_tooltip(&context.package_info().name);
 
     tauri::Builder::default()
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("omni-loopback")
+                .js_init_script(format!(
+                    "Object.defineProperty(window, '__OMNI_BRAIN_PORT__', {{ value: {} }});",
+                    brain_server::brain_port()
+                ))
+                .build(),
+        )
         // Resolve the user-visible single-instance endpoint first: otherwise
         // two near-simultaneous launches could win different independent locks.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -179,24 +188,9 @@ async fn main() {
                         }
                     }
                     "pause_capture" => {
-                        // Acknowledge the tray toggle only after the native action gate has
-                        // drained and the current policy is revoked. The UI must not display
-                        // a confirmed pause while a previously admitted capture is still active.
-                        let app_handle = (*app).clone();
-                        tauri::async_runtime::spawn(async move {
-                            match capture_policy::mark_invalidated().await {
-                                Ok(_) => {
-                                    if let Some(window) = app_handle.get_window("main") {
-                                        let _ = window.emit("toggle-capture-pause", ());
-                                    }
-                                }
-                                Err(error) => {
-                                    if let Some(window) = app_handle.get_window("main") {
-                                        let _ = window.emit("capture-policy-revocation-failed", error);
-                                    }
-                                }
-                            }
-                        });
+                        if let Some(window) = app.get_window("main") {
+                            window.trigger("request-capture-pause", None);
+                        }
                     }
                     "quit" => {
                         println!("[Omni-Context] 正在通过托盘菜单退出应用，清理 Brain Server...");
@@ -215,6 +209,13 @@ async fn main() {
                 app.app_handle().exit(0);
                 return Ok(());
             }
+
+            let main_window = app.get_window("main").ok_or_else(|| anyhow::anyhow!("missing main window"))?;
+            capture_policy::bind_main_window(main_window.clone());
+            let pause_window = main_window.clone();
+            main_window.listen("request-capture-pause", move |_| {
+                capture_policy::request_pause(pause_window.clone());
+            });
 
             // Native approval authority is initialized before Brain and uses
             // durable app-data paths so replay protection survives a restart.
@@ -468,6 +469,7 @@ async fn main() {
             commands::stop_brain_server,
             commands::restart_brain_server,
             commands::trigger_precipitate,
+            hardware_actions::capture_and_extract,
             commands::trigger_decision,
             commands::trigger_reset,
             commands::register_global_shortcuts,
@@ -480,7 +482,6 @@ async fn main() {
             commands::mcp_get_clients_status,
             commands::mcp_install_to,
             commands::mcp_open_config_folder,
-            commands::get_foreground_window_info,
             commands::get_pair_code,
             commands::regenerate_pair_code,
             commands::get_local_api_token,
@@ -544,7 +545,7 @@ mod low_resource_evaluation_tests {
     }
 
     #[test]
-    fn evaluation_only_removes_main_startup_focus() {
+    fn evaluation_keeps_the_main_window_hidden_and_does_not_change_the_hud() {
         let mut windows = vec![
             WindowConfig {
                 label: "main".into(),
@@ -561,6 +562,8 @@ mod low_resource_evaluation_tests {
         ];
         let mut expected = windows.clone();
         expected[0].focus = false;
+        expected[0].visible = false;
+        expected[0].skip_taskbar = true;
         configure_evaluation_windows(&mut windows, Some("1"));
         assert_eq!(
             serde_json::to_value(&windows).unwrap(),
