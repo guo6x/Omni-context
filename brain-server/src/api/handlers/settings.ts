@@ -1,8 +1,6 @@
 import http from 'http';
-import fs from 'fs';
-import path from 'path';
 import { RequestContext, parseBody, sendResponse, sendError } from '../routes.js';
-import { fileURLToPath } from 'url';
+import { hasDefaultOcrData } from '../../ocr/pipeline.js';
 
 function maskApiKey(key: string): string {
   if (!key) return '';
@@ -52,16 +50,7 @@ export const handleSettingsRoutes = [
     path: '/api/status',
     handler: async (req: http.IncomingMessage, res: http.ServerResponse, ctx: RequestContext) => {
       // 1. 检查 OCR Ready 状态
-      let ocrReady = false;
-      try {
-        const tessdataPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../../models/tessdata');
-        if (fs.existsSync(tessdataPath)) {
-          const files = fs.readdirSync(tessdataPath);
-          ocrReady = files.some(f => f.endsWith('.traineddata') || f.endsWith('.traineddata.gz'));
-        }
-      } catch (err) {
-        console.warn('[StatusHandler] 检查 OCR 状态出错:', err);
-      }
+      const ocrReady = hasDefaultOcrData();
 
       // 2. 检查 Embedding 状态
       let embeddingStatus = ctx.embeddingService.getStatus();
@@ -95,7 +84,7 @@ export const handleSettingsRoutes = [
       }
 
       // 6. 汇总总体健康状况（有降级项则 ok 为 false）
-      const ok = embeddingStatus !== 'hash-fallback' && llmEnabled;
+      const ok = embeddingStatus !== 'hash-fallback' && llmEnabled && ocrReady;
 
       sendResponse(res, 200, {
         ok,

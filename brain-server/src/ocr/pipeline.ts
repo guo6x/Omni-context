@@ -9,6 +9,8 @@
  */
 
 import { join, dirname } from 'path';
+import { readFileSync, statSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'url';
 import { createAuditedAiFetch } from '../security/audited-ai-fetch.js';
 
@@ -50,6 +52,30 @@ const DEFAULT_OCR_CONFIG: OCRConfig = {
   languages: 'eng+chi_sim', // 英文 + 简体中文
 };
 
+const TESSDATA = join(dirname(fileURLToPath(import.meta.url)), '../../models/tessdata');
+const checkedData = new Map<string, { stamp: string; ready: boolean }>();
+
+// Check the same compressed files that the worker opens. Avoid inflating the
+// language data on every status poll. Packaging separately pins both hashes.
+export function hasDefaultOcrData(dir = TESSDATA): boolean {
+  return DEFAULT_OCR_CONFIG.languages.split('+').every(lang => {
+    const file = join(dir, lang + '.traineddata.gz');
+    try {
+      const info = statSync(file);
+      if (!info.isFile() || !info.size || info.size > 32 * 1024 * 1024) return false;
+      const stamp = [info.size, info.mtimeMs, info.ctimeMs].join(':');
+      const previous = checkedData.get(file);
+      if (previous?.stamp === stamp) return previous.ready;
+      const ready = gunzipSync(readFileSync(file), { maxOutputLength: 64 * 1024 * 1024 }).length > 0;
+      checkedData.set(file, { stamp, ready });
+      return ready;
+    } catch {
+      checkedData.delete(file);
+      return false;
+    }
+  });
+}
+
 export class OCRPipeline {
   private config: OCRConfig;
   private worker: any = null;
@@ -89,12 +115,11 @@ export class OCRPipeline {
       const Tesseract = await import('tesseract.js');
 
       if (!this.worker) {
-        const langPath = join(dirname(fileURLToPath(import.meta.url)), '../../models/tessdata');
         // tesseract.js v7 类型声明对动态 import 返回的签名偏窄，
         // 运行时 createWorker(langs, oem, options) 三点都是有效的
         const createWorker = (Tesseract as any).createWorker || Tesseract.createWorker;
         this.worker = await createWorker(this.config.languages, 1, {
-          langPath,
+          langPath: TESSDATA,
           gzip: true,
           cacheMethod: 'none',
         });

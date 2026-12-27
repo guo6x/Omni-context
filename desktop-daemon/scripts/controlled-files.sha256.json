@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-27T13:18:17.592Z",
+  "generatedAt": "2026-12-27T17:39:45.015Z",
   "files": {
     "package.json": "f00feadac9e444cb7d773647e9daacfcbf413d02bee19ecb192ee7347c58be71",
     "next.config.js": "36d83548dafb510e0b1934e337566ed9bc946613e1fa5699e3639389d5027f6a",
@@ -10,9 +10,9 @@
     "src-tauri/Cargo.toml": "41bd18f6936ffb3d3a93be909028fd58c9b79c4e32450e689b6f786fc2c278fa",
     "src-tauri/Cargo.lock": "635cf942ef92243b4ef59d8902b763d1064bc48615678fb58b9a8f1072c11824",
     "src-tauri/build.rs": "7168c36b13189b57efe81852e181b3ac42bdd992465fee3791bff0dac0edff05",
-    "src-tauri/tauri.conf.json": "b450a65f6ef8bb3afcbac6409f7a4099cc13b344fbc239ad4893d45d51689e05",
-    "src-tauri/tauri.prod.conf.json": "2df5066bb0e18fb89a6f00aea7dc237edd5679a20323f9f4d0389b6a5c20ccc0",
-    "src-tauri/tauri.acceptance.conf.json": "8d372c80b7214ee2a7af9d095016387388f8135218990677c722466613f20627",
+    "src-tauri/tauri.conf.json": "c494d3c2b8f5fef59bd455623196f5f15084ea4ddc05d0134788b1432541e65e",
+    "src-tauri/tauri.prod.conf.json": "f41e6efcb560e37dc925e9a942fc29f9d236087b07233c19939b7a836974cffc",
+    "src-tauri/tauri.acceptance.conf.json": "975429235001409dc85228a3d981f8bec14778fe189114d5a69f522e23cb4292",
     "src-tauri/nsis/SimpChinese.nsh": "35271d515e496812557e0952658d0b4b2bcaac57b55e63ed11a5b8a40bb24069",
     "src-tauri/nsis/English.nsh": "b8321459acff720c76fbe090765b526ff3f2c33def5e5334742cff673f30926b",
     "src-tauri/tauri.ci.conf.json": "f1754a45111c2870d849882b3a0aaeef2a88a17e5259848accc2d6ffc23a4228",

@@ -105,6 +105,12 @@ jobs:
           fi
           echo "Embedded $NODE_BIN: $(which node)"
 
+      - name: Fetch and verify the offline E5 and OCR resources
+        shell: bash
+        run: |
+          node desktop-daemon/scripts/offline-models.cjs --fetch
+          node desktop-daemon/scripts/offline-models.cjs --stage
+
       - name: Build Next.js frontend
         run: npm run build
         working-directory: desktop-daemon
