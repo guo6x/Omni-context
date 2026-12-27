@@ -3,7 +3,13 @@
  * 非 Tauri 环境（浏览器开发 / 测试）静默降级为普通 fetch。
  */
 
-const BRAIN_URL = process.env.NEXT_PUBLIC_BRAIN_URL || 'http://127.0.0.1:3001';
+// The packaged WebView must use the port selected by its own native process.
+// A separate evaluation profile must never fall back to another user's Brain.
+const nativePort = typeof window === 'undefined' ? undefined
+  : (window as Window & { readonly __OMNI_BRAIN_PORT__?: number }).__OMNI_BRAIN_PORT__;
+const BRAIN_URL = nativePort === undefined
+  ? process.env.NEXT_PUBLIC_BRAIN_URL || 'http://127.0.0.1:3001'
+  : `http://127.0.0.1:${nativePort}`;
 
 type TokenSnapshot = { token: string | null; generation: number };
 

@@ -1,7 +1,7 @@
 """Bounded home/approval rendering checks using synthetic in-memory fixtures.
 
-Serve the production static export on its own loopback port. Build it with
-NEXT_PUBLIC_BRAIN_URL matching --api-origin. This runner starts no backend,
+Serve the production static export on its own loopback port. Supply a distinct
+loopback fixture port via --api-origin. This runner starts no backend,
 uses no persistent browser profile and never contacts the installed client.
 This is browser rendering evidence, NOT installed Windows acceptance.
 """
@@ -106,6 +106,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:3025")
     parser.add_argument("--api-origin", default="http://127.0.0.1:4325")
+    parser.add_argument("--home-only", action="store_true", help="Only check the empty and populated home screens")
     parser.add_argument("--evidence", type=Path, required=True, help="New directory; never overwritten")
     parser.add_argument("--browser-executable", type=Path,
                         default=Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"))
@@ -182,6 +183,7 @@ def main() -> None:
                                  "captureBlocklist": ["SyntheticSensitiveApp"], "autoHUD": False},
                     "llmProvider": {"apiUrl": api_origin + "/never-a-real-model", "apiKey": "", "model": "synthetic-no-model"}}
         return """(() => {
+          window.__OMNI_BRAIN_PORT__ = FIXTURE_PORT;
           localStorage.setItem('omnicontext_language', LANGUAGE);
           localStorage.setItem('omnicontext-settings', JSON.stringify(SETTINGS));
           localStorage.setItem('omni_onboarded', 'true');
@@ -228,7 +230,7 @@ def main() -> None:
               }
             };
           }
-        })();""".replace("LANGUAGE", json.dumps(language)).replace("SETTINGS", json.dumps(settings)).replace("TOKEN", json.dumps(TOKEN)).replace("ALLOW_FIXTURE_APPROVAL", json.dumps(allow_fixture_approval))
+        })();""".replace("FIXTURE_PORT", json.dumps(urlsplit(api_origin).port)).replace("LANGUAGE", json.dumps(language)).replace("SETTINGS", json.dumps(settings)).replace("TOKEN", json.dumps(TOKEN)).replace("ALLOW_FIXTURE_APPROVAL", json.dumps(allow_fixture_approval))
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(
@@ -273,7 +275,12 @@ def main() -> None:
                     elif parsed.path == "/health" and request.method == "GET":
                         fulfill(route, {"status": "ok", "fixture": True})
                     elif parsed.path == "/api/graph/context" and request.method == "POST":
-                        fulfill(route, graph)
+                        if state["mode"] == "empty_library":
+                            fulfill(route, {"entities": [], "relationships": [], "total": 0})
+                        elif state["mode"] == "refresh_error":
+                            fulfill(route, {"error": "SYNTHETIC_UNAVAILABLE"}, 503)
+                        else:
+                            fulfill(route, graph)
                     elif parsed.path == "/api/notifications" and request.method == "GET":
                         fulfill(route, [])
                     elif parsed.path == "/api/settings/llm" and request.method == "POST":
@@ -335,6 +342,43 @@ def main() -> None:
                 expect(dialog.get_by_role("button", name=copy["approve"], exact=True)).to_have_count(0)
                 expect(dialog.get_by_role("button", name=copy["run"], exact=True)).to_have_count(0)
 
+            for width, height, language in [(390, 480, "en"), (1024, 640, "zh"), (390, 480, "zh")]:
+                page, context, state = new_page(width, height, language, mode="empty_library")
+                field = page.get_by_test_id("ask-primary-input")
+                action = page.get_by_test_id("empty-import")
+                expect(page.get_by_test_id("header-privacy")).to_have_attribute("data-state", "paused")
+                expect(action).to_be_visible()
+                expect(page.get_by_test_id("graph-filters")).to_have_count(0)
+                expect(page.locator(".omni-graph-view aside, .omni-graph-view canvas")).to_have_count(0)
+                assert page.get_by_test_id("workspace-navigation").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+                for target in (field, action, page.get_by_test_id("empty-dismiss")):
+                    assert target.evaluate("""el => {
+                      const r = el.getBoundingClientRect();
+                      return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+                    }"""), target
+                screenshot(page, f"empty-{language}-{width}x{height}")
+                field.fill("synthetic unsent draft")
+                action.click()
+                page.keyboard.press("Escape")
+                expect(action).to_be_focused()
+                expect(field).to_have_value("synthetic unsent draft")
+                if language == "zh":
+                    refresh = page.get_by_test_id("header-refresh")
+                    state["mode"] = "refresh_error"
+                    refresh.click()
+                    expect(page.get_by_text("刷新图谱失败", exact=True).first).to_be_visible()
+                    expect(page.get_by_text("图谱已更新", exact=True)).to_have_count(0)
+                    expect(action).to_have_count(0)
+                    state["mode"] = "populated"
+                    refresh.click()
+                    expect(page.locator(".omni-graph-view canvas").first).to_be_visible(timeout=30000)
+                    expect(page.get_by_text("刷新图谱失败", exact=True)).to_have_count(0)
+                    expect(field).to_have_value("synthetic unsent draft")
+                collect_native(page)
+                no_native_side_effects()
+                check(f"empty_{language}_{width}x{height}_unobstructed_import_and_draft")
+                context.close()
+
             for width, height in [(1440, 900), (1024, 640), (390, 700)]:
                 page, context, _ = new_page(width, height)
                 expect(page.get_by_test_id("ask-first-empty-state")).to_have_count(0)
@@ -374,6 +418,11 @@ def main() -> None:
                 suggestion.click(trial=True)
                 screenshot(page, f"home-suggestions-zh-{width}x{height}")
                 check(f"home_{width}x{height}_unobstructed_real_3d_and_suggestions")
+                if args.home_only:
+                    collect_native(page)
+                    no_native_side_effects()
+                    context.close()
+                    continue
                 field.press("Tab")
                 dialog = open_approvals(page)
                 empty_assertions(dialog)
@@ -385,6 +434,12 @@ def main() -> None:
                 no_native_side_effects()
                 check(f"approval_empty_{width}x{height}_explains_purpose_without_side_effects")
                 context.close()
+
+            if args.home_only:
+                assert not blocked and not unknown_api and not page_errors, (blocked, unknown_api, page_errors)
+                check("isolated_home_rendering", intercepted_api_requests=len(requests))
+                result["status"] = "CONTROLLED_HOME_RENDERING_PASS"
+                return
 
             page, context, state = new_page(mode="loading")
             dialog = open_approvals(page)

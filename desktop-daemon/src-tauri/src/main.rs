@@ -37,9 +37,8 @@ pub static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
 // This flag prevents the monitor from racing an intentional full shutdown.
 pub static APP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
-// Reuse the Brain's explicit low-resource evaluation opt-in. This only keeps
-// a controlled native observation from taking focus/global shortcuts; it does
-// not change capture policy, authorization, or ordinary desktop startup.
+// Controlled observations must not claim global shortcuts, show windows,
+// or access the host foreground. Normal desktop startup is unchanged.
 pub(crate) fn low_resource_evaluation_enabled(value: Option<&str>) -> bool {
     value == Some("1")
 }
@@ -51,7 +50,65 @@ fn configure_evaluation_windows(
     if low_resource_evaluation_enabled(evaluation_mode) {
         for window in windows.iter_mut().filter(|window| window.label == "main") {
             window.focus = false;
+            window.visible = false;
+            window.skip_taskbar = true;
         }
+    }
+}
+
+const PRIVATE_ALPHA_ID: &str = "com.omni-context.alpha";
+
+fn configure_private_alpha(config: &mut tauri::utils::config::TauriConfig) {
+    if config.bundle.identifier == PRIVATE_ALPHA_ID {
+        // Keep the production Cargo feature graph. Disabling the updater
+        // in CLI config rewrites both Cargo.toml and Cargo.lock. Disable it
+        // before Tauri registers listeners and before any startup check.
+        config.updater.active = false;
+        config.updater.endpoints = None;
+    }
+}
+
+// The Windows installers have distinct names, but the existing Brain and
+// MCP clients share a fixed local data path. Never adopt a pre-existing
+// profile for this first-install-only trial, even after an uninstall.
+#[cfg(windows)]
+fn claim_private_alpha_profile(local: &std::path::Path, roaming: &std::path::Path) -> std::io::Result<()> {
+    use std::fs;
+    use std::io::{Error, ErrorKind, Write};
+    use std::os::windows::fs::MetadataExt;
+
+    let conflict = || Error::new(ErrorKind::AlreadyExists, "existing or unverifiable Omni profile");
+    if !local.is_absolute() || !roaming.is_absolute()
+        || local.join("com.omni-context.app").try_exists()?
+        || roaming.join("com.omni-context.app").try_exists()?
+    {
+        return Err(conflict());
+    }
+    let root = local.join("omni-context");
+    let marker = root.join(".private-alpha-profile");
+    match fs::create_dir(&root) {
+        Ok(()) => {
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(marker)?;
+            file.write_all(PRIVATE_ALPHA_ID.as_bytes())?;
+            file.sync_all()
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            const REPARSE: u32 = 0x400;
+            let meta = fs::symlink_metadata(&root)?;
+            if !meta.is_dir() || meta.file_attributes() & REPARSE != 0 {
+                return Err(conflict());
+            }
+            let flag = fs::symlink_metadata(&marker)?;
+            if !flag.is_file() || flag.file_attributes() & REPARSE != 0
+                || flag.len() != PRIVATE_ALPHA_ID.len() as u64
+                || fs::read(marker)? != PRIVATE_ALPHA_ID.as_bytes()
+                || root.join("Omni-Context.exe").try_exists()?
+            {
+                return Err(conflict());
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -74,7 +131,31 @@ async fn main() {
     println!("[Omni-Context] 启动桌面守护进程...");
 
     let mut context = tauri::generate_context!();
+    configure_private_alpha(&mut context.config_mut().tauri);
+    let updates_enabled = context.config().tauri.updater.active;
     let evaluation_mode = std::env::var("OMNI_EVALUATION_MODE").ok();
+    #[cfg(windows)]
+    if context.config().tauri.bundle.identifier == PRIVATE_ALPHA_ID {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let roaming = std::env::var("APPDATA").unwrap_or_default();
+        if claim_private_alpha_profile(local.as_ref(), roaming.as_ref()).is_err() {
+            eprintln!("[Omni-Context] Alpha profile unavailable. No services started.");
+            if !low_resource_evaluation_enabled(evaluation_mode.as_deref()) {
+                use windows::core::w;
+                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+                // SAFETY: both arguments are static, null-terminated strings.
+                unsafe {
+                    MessageBoxW(
+                        None,
+                        w!("检测到已有资料或无法确认资料目录。为保护数据，试用版未启动。请保留原有文件并联系邀请方。"),
+                        w!("Omni-Context Alpha"),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+            }
+            std::process::exit(2);
+        }
+    }
     configure_evaluation_windows(
         &mut context.config_mut().tauri.windows,
         evaluation_mode.as_deref(),
@@ -91,7 +172,7 @@ async fn main() {
     let open_data = CustomMenuItem::new("open_data".to_string(), "打开数据目录");
     let open_logs = CustomMenuItem::new("open_logs".to_string(), "打开日志目录");
     let settings = CustomMenuItem::new("settings".to_string(), "设置...");
-    let pause_capture = CustomMenuItem::new("pause_capture".to_string(), "暂停抓取");
+    let pause_capture = CustomMenuItem::new("pause_capture".to_string(), "暂停捕获");
     let quit = CustomMenuItem::new("quit".to_string(), "退出 Omni-Context");
 
     let tray_menu = SystemTrayMenu::new()
@@ -109,9 +190,17 @@ async fn main() {
 
     let system_tray = SystemTray::new()
         .with_menu(tray_menu)
-        .with_tooltip("Omni-Context");
+        .with_tooltip(&context.package_info().name);
 
     tauri::Builder::default()
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("omni-loopback")
+                .js_init_script(format!(
+                    "Object.defineProperties(window, {{ __OMNI_BRAIN_PORT__: {{ value: {} }}, __OMNI_UPDATES_ENABLED__: {{ value: {updates_enabled} }} }});",
+                    brain_server::brain_port()
+                ))
+                .build(),
+        )
         // Resolve the user-visible single-instance endpoint first: otherwise
         // two near-simultaneous launches could win different independent locks.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -178,26 +267,10 @@ async fn main() {
                             let _ = window.emit("open-settings", ());
                         }
                     }
-                    "pause_capture" => {
-                        // Acknowledge the tray toggle only after the native action gate has
-                        // drained and the current policy is revoked. The UI must not display
-                        // a confirmed pause while a previously admitted capture is still active.
-                        let app_handle = (*app).clone();
-                        tauri::async_runtime::spawn(async move {
-                            match capture_policy::mark_invalidated().await {
-                                Ok(_) => {
-                                    if let Some(window) = app_handle.get_window("main") {
-                                        let _ = window.emit("toggle-capture-pause", ());
-                                    }
-                                }
-                                Err(error) => {
-                                    if let Some(window) = app_handle.get_window("main") {
-                                        let _ = window.emit("capture-policy-revocation-failed", error);
-                                    }
-                                }
-                            }
-                        });
-                    }
+                    // The Tauri event bus can queue a trigger behind an unrelated
+                    // listener. Revoke on the menu callback itself, even when the
+                    // main window is missing or its renderer is unresponsive.
+                    "pause_capture" => capture_policy::request_pause(),
                     "quit" => {
                         println!("[Omni-Context] 正在通过托盘菜单退出应用，清理 Brain Server...");
                         APP_SHUTTING_DOWN.store(true, Ordering::SeqCst);
@@ -215,6 +288,9 @@ async fn main() {
                 app.app_handle().exit(0);
                 return Ok(());
             }
+
+            let main_window = app.get_window("main").ok_or_else(|| anyhow::anyhow!("missing main window"))?;
+            capture_policy::bind_main_window(main_window);
 
             // Native approval authority is initialized before Brain and uses
             // durable app-data paths so replay protection survives a restart.
@@ -340,7 +416,7 @@ async fn main() {
             // AppHandle::updater() 方法随之才存在。CI 用 updater 关闭的配置打包，
             // 故对整段更新检查加 cfg 守卫，关闭时直接编译掉、跳过检查。
             #[cfg(updater)]
-            {
+            if app.config().tauri.updater.active {
                 let update_handle = app.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -468,10 +544,12 @@ async fn main() {
             commands::stop_brain_server,
             commands::restart_brain_server,
             commands::trigger_precipitate,
+            hardware_actions::capture_and_extract,
             commands::trigger_decision,
             commands::trigger_reset,
             commands::register_global_shortcuts,
             commands::set_close_behavior,
+            commands::set_hud_visibility,
             commands::quit_app,
             commands::open_data_folder,
             commands::open_logs_folder,
@@ -480,7 +558,6 @@ async fn main() {
             commands::mcp_get_clients_status,
             commands::mcp_install_to,
             commands::mcp_open_config_folder,
-            commands::get_foreground_window_info,
             commands::get_pair_code,
             commands::regenerate_pair_code,
             commands::get_local_api_token,
@@ -515,8 +592,58 @@ async fn main() {
 
 #[cfg(test)]
 mod low_resource_evaluation_tests {
-    use super::{configure_evaluation_windows, low_resource_evaluation_enabled};
+    use super::{
+        configure_evaluation_windows, configure_private_alpha, low_resource_evaluation_enabled,
+        PRIVATE_ALPHA_ID,
+    };
     use tauri::utils::config::WindowConfig;
+
+    #[test]
+    fn only_private_alpha_disables_the_production_updater() {
+        let mut config = tauri::utils::config::TauriConfig::default();
+        config.updater.active = true;
+        config.bundle.identifier = "com.omni-context.app".into();
+        configure_private_alpha(&mut config);
+        assert!(config.updater.active);
+        config.bundle.identifier = PRIVATE_ALPHA_ID.into();
+        configure_private_alpha(&mut config);
+        assert!(!config.updater.active);
+        assert!(config.updater.endpoints.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_alpha_never_claims_an_existing_standard_profile() {
+        use super::claim_private_alpha_profile as claim;
+        use std::fs;
+        let path = std::env::temp_dir().join(format!(
+            "omni-profile-check-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros(),
+        ));
+        fs::create_dir(&path).unwrap();
+        let root = path.join("omni-context");
+        fs::create_dir(&root).unwrap();
+        let old = root.join("existing.db");
+        fs::write(&old, b"synthetic").unwrap();
+        assert!(claim(&path, &path).is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"synthetic");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_file(old).unwrap();
+        fs::remove_dir(&root).unwrap();
+        claim(&path, &path).unwrap();
+        claim(&path, &path).unwrap();
+        let other = path.join("com.omni-context.app");
+        fs::create_dir(&other).unwrap();
+        assert!(claim(&path, &path).is_err());
+        fs::remove_dir(other).unwrap();
+        let marker = root.join(".private-alpha-profile");
+        fs::write(&marker, b"wrong").unwrap();
+        assert!(claim(&path, &path).is_err());
+        fs::remove_file(marker).unwrap();
+        fs::remove_dir(root).unwrap();
+        fs::remove_dir(path).unwrap();
+    }
 
     #[test]
     fn requires_the_exact_evaluation_opt_in() {
@@ -544,7 +671,7 @@ mod low_resource_evaluation_tests {
     }
 
     #[test]
-    fn evaluation_only_removes_main_startup_focus() {
+    fn evaluation_keeps_the_main_window_hidden_and_does_not_change_the_hud() {
         let mut windows = vec![
             WindowConfig {
                 label: "main".into(),
@@ -561,6 +688,8 @@ mod low_resource_evaluation_tests {
         ];
         let mut expected = windows.clone();
         expected[0].focus = false;
+        expected[0].visible = false;
+        expected[0].skip_taskbar = true;
         configure_evaluation_windows(&mut windows, Some("1"));
         assert_eq!(
             serde_json::to_value(&windows).unwrap(),

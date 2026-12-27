@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     OnceLock, RwLock,
 };
 
@@ -79,6 +79,8 @@ pub struct CapturePolicy {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForegroundWindow {
+    pub window_id: isize,
+    pub process_id: u32,
     pub title: String,
     pub process_name: String,
 }
@@ -98,6 +100,10 @@ struct PolicyRuntime {
     store: PolicyStore,
     gate: tokio::sync::Mutex<()>,
     revocation_latch: Option<PathBuf>,
+    // Independent of the action gate: persist a stop before waiting for a
+    // long-running request, even if the user exits immediately afterwards.
+    latch_lock: std::sync::Mutex<()>,
+    pause_required: AtomicBool,
     // One atomic word orders policy generations, revocation, action admission,
     // and result commitment. Bit 0 is invalidated, bit 1 is an admitted native
     // capture/upload operation, and the remaining bits are the generation.
@@ -111,7 +117,9 @@ impl Default for PolicyRuntime {
             gate: tokio::sync::Mutex::new(()),
             // Start invalidated at generation zero.
             state: AtomicU64::new(STATE_INVALIDATED),
+            pause_required: AtomicBool::new(false),
             revocation_latch: None,
+            latch_lock: std::sync::Mutex::new(()),
         }
     }
 }
@@ -179,6 +187,45 @@ impl Drop for CaptureActionLease<'_> {
 }
 
 static POLICY: OnceLock<PolicyRuntime> = OnceLock::new();
+static MAIN_WINDOW: OnceLock<tauri::Window> = OnceLock::new();
+
+pub fn bind_main_window(window: tauri::Window) {
+    let _ = MAIN_WINDOW.set(window);
+}
+
+// A stale active snapshot cannot prove that a pending WebView change made
+// it across a broken IPC channel. Require a fresh, single-use response from
+// the main window for each read and each submission. No polling, window
+// title, blocklist, clipboard text or pixels cross this channel.
+async fn check_renderer(generation: u64) -> Result<(), String> {
+    let window = MAIN_WINDOW
+        .get()
+        .ok_or("privacy window unavailable; capture denied")?;
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce)
+        .map_err(|_| "privacy challenge unavailable; capture denied")?;
+    let challenge = hex::encode(nonce);
+    let (reply, mut answer) = tokio::sync::mpsc::channel(1);
+    let listener = window.listen(format!("capture-policy-ack-{challenge}"), move |_| {
+        let _ = reply.try_send(());
+    });
+    let sent = window.emit(
+        "capture-policy-check",
+        serde_json::json!({
+            "challenge": challenge, "generation": generation,
+        }),
+    );
+    let confirmed = sent.is_ok()
+        && matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), answer.recv()).await,
+            Ok(Some(()))
+        );
+    window.unlisten(listener);
+    if !confirmed {
+        return Err("live privacy confirmation unavailable; capture denied".to_string());
+    }
+    Ok(())
+}
 
 fn policy_runtime() -> &'static PolicyRuntime {
     POLICY.get_or_init(|| {
@@ -189,8 +236,7 @@ fn policy_runtime() -> &'static PolicyRuntime {
 }
 
 /// Publish the WebView's persisted privacy preferences as a native runtime
-/// snapshot. It is refreshed on startup and every persisted settings change;
-/// keeping it in memory avoids timer throttling changing normal tray behavior.
+/// snapshot. A live response may restrict this grant, never expand it.
 pub async fn set_policy(
     expected_generation: u64,
     capture_paused: bool,
@@ -210,6 +256,9 @@ pub async fn set_policy(
 impl PolicyRuntime {
     fn with_revocation_latch(revocation_latch: PathBuf) -> Self {
         Self {
+            pause_required: AtomicBool::new(
+                revocation_latch_present(&revocation_latch).unwrap_or(true),
+            ),
             revocation_latch: Some(revocation_latch),
             ..Self::default()
         }
@@ -257,20 +306,35 @@ impl PolicyRuntime {
             return Err("capture policy generation is exhausted; capture denied".to_string());
         }
         let revoked_state = (expected_generation << STATE_GENERATION_SHIFT) | STATE_INVALIDATED;
+        let _latch = self
+            .latch_lock
+            .lock()
+            .map_err(|_| "privacy latch unavailable")?;
         if self.state.load(Ordering::SeqCst) != revoked_state {
             return Err("stale capture policy confirmation denied".to_string());
         }
         self.store.invalidate();
-        if self.revocation_latch_present()? && !explicit_confirmation {
+        if (self.revocation_latch_present()? && !explicit_confirmation)
+            || (self.pause_required.load(Ordering::SeqCst)
+                && (!explicit_confirmation || !capture_paused))
+        {
             return Err(
                 "capture policy remains revoked; explicit privacy settings confirmation required"
                     .to_string(),
             );
         }
+        // A stored preference is never a new grant. Only an explicit user
+        // action in the current session can enable screen or clipboard reads.
+        if !capture_paused && !explicit_confirmation {
+            return Err("capture requires an explicit grant for this session".to_string());
+        }
         self.store.set(capture_paused, capture_blocklist)?;
         if explicit_confirmation {
             if let Some(path) = self.revocation_latch.as_deref() {
                 clear_revocation_latch(path)?;
+            }
+            if capture_paused {
+                self.pause_required.store(false, Ordering::SeqCst);
             }
         }
         let confirmed_state = expected_generation << STATE_GENERATION_SHIFT;
@@ -292,20 +356,74 @@ impl PolicyRuntime {
         Ok(())
     }
 
+    // Intentionally not async: calling this method must close admission and
+    // record the stop before the caller can enqueue any work or return.
+    fn begin_tray_pause(&self) -> impl Future<Output = Result<u64, String>> + '_ {
+        let generation = self.begin_invalidation();
+        let persisted = self.record_revocation(true, true);
+        self.finish_invalidation(generation, persisted)
+    }
+
     async fn invalidate(&self, require_reconfirmation: bool) -> Result<u64, String> {
         // Revoke atomically before waiting for an admitted native action to
         // leave the gate. Explicit privacy changes also write a durable latch
         // so a failed WebView save cannot restore an older permissive setting
         // after restart.
         let generation = self.begin_invalidation();
-        let _gate = self.gate.lock().await;
-        self.store.invalidate();
+        let persisted = self.record_revocation(require_reconfirmation, false);
+        self.finish_invalidation(generation, persisted).await
+    }
+
+    fn record_revocation(
+        &self,
+        require_reconfirmation: bool,
+        pause_required: bool,
+    ) -> Result<(), String> {
+        let _latch = self
+            .latch_lock
+            .lock()
+            .map_err(|_| "privacy latch unavailable")?;
+        if pause_required {
+            self.pause_required.store(true, Ordering::SeqCst);
+        }
         if require_reconfirmation {
             if let Some(path) = self.revocation_latch.as_deref() {
                 write_revocation_latch(path)?;
             }
         }
+        Ok(())
+    }
+
+    async fn finish_invalidation(
+        &self,
+        generation: u64,
+        persisted: Result<(), String>,
+    ) -> Result<u64, String> {
+        let _gate = self.gate.lock().await;
+        // Older drains must not erase the result of a more recent transaction.
+        if self.state.load(Ordering::SeqCst) >> STATE_GENERATION_SHIFT == generation {
+            self.store.invalidate();
+        }
+        persisted?;
         Ok(generation)
+    }
+
+    async fn confirm_live<F, Fut>(&self, check: F) -> Result<u64, String>
+    where
+        F: FnOnce(u64) -> Fut,
+        Fut: Future<Output = Result<(), String>>,
+    {
+        let state = self.state.load(Ordering::SeqCst) & !STATE_ACTION_ACTIVE;
+        if self.current()?.capture_paused {
+            return Err("capture is paused; hardware capture denied".to_string());
+        }
+        check(state >> STATE_GENERATION_SHIFT).await?;
+        if self.state.load(Ordering::SeqCst) & !STATE_ACTION_ACTIVE != state {
+            return Err(
+                "capture policy changed during live confirmation; capture denied".to_string(),
+            );
+        }
+        Ok(state)
     }
 
     fn current(&self) -> Result<CapturePolicy, String> {
@@ -327,6 +445,34 @@ impl PolicyRuntime {
     ) -> Result<CaptureAuthorization, String> {
         let state = self.state.load(Ordering::SeqCst);
         let policy = self.current()?;
+        #[cfg(windows)]
+        if foreground.is_err()
+            && crate::low_resource_evaluation_enabled(
+                std::env::var("OMNI_EVALUATION_MODE").ok().as_deref(),
+            )
+        {
+            // Evaluate exclusions against this process's own hidden main HWND
+            // without inspecting a user's foreground. The result can only
+            // explain a denial. A non-match still falls through to the original
+            // unknown-foreground rejection and can never authorize a read.
+            if let Some(hwnd) = MAIN_WINDOW.get().and_then(|window| window.hwnd().ok()) {
+                let owned = windows::Win32::Foundation::HWND(hwnd.0);
+                let mut pid = 0;
+                // SAFETY: Win32 validates the handle and writes to a local u32.
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                        owned,
+                        Some(&mut pid),
+                    );
+                }
+                if pid == std::process::id() {
+                    authorize(
+                        Ok(policy.clone()),
+                        crate::commands::inspect_window(|| owned),
+                    )?;
+                }
+            }
+        }
         let foreground = foreground.map_err(|_| {
             "foreground application could not be verified; capture denied".to_string()
         })?;
@@ -364,6 +510,46 @@ impl PolicyRuntime {
             generation: authorization.generation,
             active: true,
         })
+    }
+
+    // Pin just the native window and PID while waiting for IPC. The caller
+    // must not read a new window that replaced the one that initiated capture.
+    async fn run_confirmed_read<Fg, Check, Reply, F, Fut, T>(
+        &self,
+        identity: impl FnOnce() -> Result<(isize, u32), String>,
+        check: Check,
+        foreground: Fg,
+        action: F,
+    ) -> Result<(T, CaptureAuthorization), String>
+    where
+        Fg: Fn((isize, u32)) -> Result<ForegroundWindow, String>,
+        Check: FnOnce(u64) -> Reply,
+        Reply: Future<Output = Result<(), String>>,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, String>>,
+    {
+        let mut origin = None;
+        let confirmed = self
+            .confirm_live(|generation| {
+                origin = identity().ok();
+                check(generation)
+            })
+            .await?;
+        self.run_with_foreground(
+            || {
+                if self.state.load(Ordering::SeqCst) & !STATE_ACTION_ACTIVE != confirmed {
+                    return Err("capture policy changed; capture denied".to_string());
+                }
+                let origin = origin.ok_or("unverifiable foreground")?;
+                let current = foreground(origin)?;
+                if (current.window_id, current.process_id) != origin {
+                    return Err("foreground changed during live confirmation".into());
+                }
+                Ok(current)
+            },
+            action,
+        )
+        .await
     }
 
     async fn run_with_foreground<Fg, F, Fut, T>(
@@ -473,8 +659,13 @@ impl PolicyRuntime {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, String>>,
     {
-        self.run_with_authorization_and_foreground(authorization, foreground_window, action)
-            .await
+        let source = &authorization.foreground;
+        self.run_with_authorization_and_foreground(
+            authorization,
+            || crate::commands::get_foreground_window_info((source.window_id, source.process_id)),
+            action,
+        )
+        .await
     }
 
     async fn run_with_authorization_and_foreground<Fg, F, Fut, T>(
@@ -647,8 +838,22 @@ pub async fn invalidate_capture_policy(require_reconfirmation: bool) -> Result<u
 
 /// Serialize tray-triggered revocation with native capture actions before the
 /// renderer is told to persist the new pause state.
-pub async fn mark_invalidated() -> Result<u64, String> {
-    policy_runtime().invalidate(true).await
+pub fn request_pause() {
+    let drain = policy_runtime().begin_tray_pause();
+    tauri::async_runtime::spawn(async move {
+        let result = drain.await;
+        let Some(window) = MAIN_WINDOW.get() else {
+            return;
+        };
+        match result {
+            Ok(_) => {
+                let _ = window.emit("capture-pause-requested", ());
+            }
+            Err(_) => {
+                let _ = window.emit("capture-policy-revocation-failed", "pause unconfirmed");
+            }
+        }
+    });
 }
 
 pub async fn invalidate(require_reconfirmation: bool) -> Result<u64, String> {
@@ -657,7 +862,10 @@ pub async fn invalidate(require_reconfirmation: bool) -> Result<u64, String> {
 
 fn is_identifiable(foreground: &ForegroundWindow) -> bool {
     let process = foreground.process_name.trim();
-    !process.is_empty()
+    foreground.window_id != 0
+        && foreground.process_id != 0
+        && !foreground.title.trim().is_empty()
+        && !process.is_empty()
         && !process.eq_ignore_ascii_case("unknown")
         && !process.to_ascii_lowercase().starts_with("pid:")
 }
@@ -710,8 +918,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T, String>>,
 {
-    policy_runtime()
-        .run_with_foreground(foreground_window, action)
+    run_current_if_allowed_with_authorization(action)
         .await
         .map(|(result, _)| result)
 }
@@ -724,7 +931,12 @@ where
     Fut: Future<Output = Result<T, String>>,
 {
     policy_runtime()
-        .run_with_foreground(foreground_window, action)
+        .run_confirmed_read(
+            crate::commands::foreground_identity,
+            check_renderer,
+            crate::commands::get_foreground_window_info,
+            action,
+        )
         .await
 }
 
@@ -736,17 +948,12 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T, String>>,
 {
-    policy_runtime()
-        .run_with_authorization(authorization, action)
-        .await
-}
-
-pub fn foreground_window() -> Result<ForegroundWindow, String> {
-    let info = crate::commands::get_foreground_window_info()?;
-    Ok(ForegroundWindow {
-        title: info.title,
-        process_name: info.process_name,
-    })
+    let runtime = policy_runtime();
+    if !runtime.authorization_is_current(authorization) {
+        return Err("capture authorization expired; submission denied".to_string());
+    }
+    runtime.confirm_live(check_renderer).await?;
+    runtime.run_with_authorization(authorization, action).await
 }
 
 #[cfg(test)]
@@ -769,6 +976,8 @@ mod tests {
 
     fn foreground(process_name: &str, title: &str) -> Result<ForegroundWindow, String> {
         Ok(ForegroundWindow {
+            window_id: 42,
+            process_id: 11,
             process_name: process_name.to_string(),
             title: title.to_string(),
         })
@@ -777,7 +986,7 @@ mod tests {
     async fn confirm_policy(runtime: &PolicyRuntime, paused: bool, blocklist: Vec<String>) {
         let generation = runtime.invalidate(false).await.unwrap();
         runtime
-            .set(generation, paused, blocklist, false)
+            .set(generation, paused, blocklist, !paused)
             .await
             .unwrap();
     }
@@ -792,6 +1001,147 @@ mod tests {
         .expect(
             "native invalidate path should revoke admission before waiting for the action gate",
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win32_hidden_windows_check_real_titles_and_identity_without_observing_the_desktop() {
+        use crate::commands::inspect_window;
+        use windows::core::w;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SetWindowTextW, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        struct Hidden(HWND);
+        impl Drop for Hidden {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        // Neither window is shown or activated. The selection changes only
+        // between our own synthetic HWNDs, never the user's actual desktop.
+        let make = || {
+            Hidden(unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!("Alpha fixture"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    24,
+                    24,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            })
+        };
+        let first = make();
+        let other = make();
+        let subject = inspect_window(|| first.0).unwrap();
+        assert_eq!(subject.process_id, std::process::id());
+        assert_eq!(subject.title, "Alpha fixture");
+        assert!(authorize(policy(false, &["alpha FIX"]), Ok(subject.clone())).is_err());
+        assert!(authorize(policy(false, &[&subject.process_name]), Ok(subject.clone())).is_err());
+        assert!(authorize(policy(false, &["Bank"]), Ok(subject)).is_ok());
+        let runtime = PolicyRuntime::default();
+        confirm_policy(&runtime, false, vec!["Bank".to_string()]).await;
+        let HWND(window_id) = first.0;
+        let pinned = (window_id, std::process::id());
+        // Same title and PID, distinct native windows. Reject the replacement
+        // before asking Windows to read its title.
+        assert!(
+            crate::commands::inspect_pinned_window(|| other.0, Some(pinned))
+                .unwrap_err()
+                .contains("before inspection")
+        );
+        let selected = std::cell::Cell::new(first.0);
+        let transition = runtime
+            .run_confirmed_read(
+                || Ok((selected.get().0, std::process::id())),
+                |_| async {
+                    selected.set(other.0);
+                    Ok(())
+                },
+                |pin| crate::commands::inspect_pinned_window(|| selected.get(), Some(pin)),
+                || async { Err::<(), _>("unexpected read".into()) },
+            )
+            .await;
+        assert!(transition.unwrap_err().contains("foreground"));
+        let (_, receipt) = runtime
+            .run_confirmed_read(
+                || Ok(pinned),
+                |_| async { Ok(()) },
+                |pin| crate::commands::inspect_pinned_window(|| first.0, Some(pin)),
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        let change = runtime
+            .run_with_authorization_and_foreground(
+                &receipt,
+                || inspect_window(|| other.0),
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(change.contains("foreground"));
+        let calls = AtomicUsize::new(0);
+        assert!(
+            inspect_window(|| if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                first.0
+            } else {
+                other.0
+            })
+            .is_err()
+        );
+        unsafe {
+            SetWindowTextW(first.0, w!("Bank fixture")).unwrap();
+        }
+        let blocked = runtime
+            .run_with_foreground(|| inspect_window(|| first.0), || async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(blocked.contains("blocked"));
+        unsafe {
+            SetWindowTextW(first.0, w!("")).unwrap();
+        }
+        assert!(inspect_window(|| first.0).is_err());
+        assert!(inspect_window(HWND::default).is_err());
+    }
+
+    #[tokio::test]
+    async fn identical_titles_do_not_hide_window_or_process_changes() {
+        let runtime = PolicyRuntime::default();
+        confirm_policy(&runtime, false, vec![]).await;
+        let initial = foreground("browser.exe", "Article").unwrap();
+        for replacement in [
+            ForegroundWindow {
+                window_id: 43,
+                ..initial.clone()
+            },
+            ForegroundWindow {
+                process_id: 12,
+                ..initial.clone()
+            },
+        ] {
+            let calls = AtomicUsize::new(0);
+            let result = runtime
+                .run_with_foreground(
+                    || {
+                        if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                            Ok(initial.clone())
+                        } else {
+                            Ok(replacement.clone())
+                        }
+                    },
+                    || async { Err::<(), _>("unexpected read".to_string()) },
+                )
+                .await;
+            assert!(result.unwrap_err().contains("foreground"));
+        }
     }
 
     #[tokio::test]
@@ -867,6 +1217,8 @@ mod tests {
                 Err("foreground lookup failed".to_string()),
             ),
             (policy(false, &[]), foreground("Unknown", "Article")),
+            (policy(false, &[]), foreground("PID:32", "Article")),
+            (policy(false, &[]), foreground("browser.exe", "")),
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
             let action_calls = calls.clone();
@@ -922,11 +1274,11 @@ mod tests {
         let latch = test_dir.join("capture-policy-revoked");
         let first_runtime = PolicyRuntime::with_revocation_latch(latch.clone());
 
-        // Existing persisted settings permitted capture; a privacy update
+        // The user enabled capture for this session. A privacy update
         // revokes native access before the WebView attempts its local write.
         let generation = first_runtime.invalidate(false).await.unwrap();
         first_runtime
-            .set(generation, false, vec![], false)
+            .set(generation, false, vec![], true)
             .await
             .unwrap();
         let failed_save_generation = first_runtime.invalidate(true).await.unwrap();
@@ -949,6 +1301,13 @@ mod tests {
             .unwrap_err();
         assert!(unconfirmed.contains("explicit privacy settings confirmation required"));
         assert!(restarted.current().is_err());
+        assert!(revocation_latch_present(&latch).unwrap());
+
+        // Even a stale renderer's explicit active write cannot skip recovery.
+        assert!(restarted
+            .set(startup_generation, false, vec![], true)
+            .await
+            .is_err());
         assert!(revocation_latch_present(&latch).unwrap());
 
         // The recovery choice explicitly saves "paused" before removing the
@@ -1433,6 +1792,215 @@ mod tests {
 
         assert!(result.unwrap_err().contains("immediately before upload"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn renderer_failure_or_revocation_while_waiting_denies_the_read() {
+        let runtime = PolicyRuntime::default();
+        confirm_policy(&runtime, true, vec![]).await;
+        assert!(runtime
+            .confirm_live(|_| async { panic!("paused should not query IPC") })
+            .await
+            .is_err());
+        confirm_policy(&runtime, false, vec![]).await;
+        assert!(runtime
+            .confirm_live(|_| async { Err("disconnected".into()) })
+            .await
+            .is_err());
+        assert!(runtime.confirm_live(|_| async { Ok(()) }).await.is_ok());
+        let result = runtime
+            .confirm_live(|_| async {
+                runtime.invalidate(true).await?;
+                Ok(())
+            })
+            .await;
+        assert!(result.unwrap_err().contains("changed"));
+    }
+
+    #[tokio::test]
+    async fn live_read_stays_bound_to_the_origin_across_renderer_confirmation() {
+        use std::cell::Cell;
+        let runtime = PolicyRuntime::default();
+        let lookups = Cell::new(0);
+        let reads = Cell::new(0);
+        let read = || async {
+            reads.set(reads.get() + 1);
+            Ok(())
+        };
+        let lookup = |_| {
+            lookups.set(lookups.get() + 1);
+            foreground("notes.exe", "Notes")
+        };
+        let identity = || {
+            lookups.set(lookups.get() + 1);
+            Ok((42, 11))
+        };
+        for paused in [None, Some(true)] {
+            if let Some(paused) = paused {
+                confirm_policy(&runtime, paused, vec![]).await;
+            }
+            assert!(runtime
+                .run_confirmed_read(
+                    identity,
+                    |_| async { panic!("unexpected IPC") },
+                    lookup,
+                    read,
+                )
+                .await
+                .is_err());
+        }
+        assert_eq!(lookups.get(), 0);
+        confirm_policy(&runtime, false, vec!["Bank".into()]).await;
+        // During the IPC wait the selected source becomes an allowed window
+        // with another HWND, another PID, or an unknown initial identity.
+        for origin in [Some((43, 11)), Some((42, 12)), None] {
+            let selected = Cell::new(origin);
+            let result = runtime
+                .run_confirmed_read(
+                    || selected.get().ok_or("unknown".into()),
+                    |_| async {
+                        selected.set(Some((42, 11)));
+                        Ok(())
+                    },
+                    |pin| {
+                        assert_eq!(selected.get(), Some((42, 11)));
+                        lookup(pin)
+                    },
+                    read,
+                )
+                .await;
+            assert!(result.unwrap_err().contains("foreground"));
+        }
+        let ok = |_| async { Ok(()) };
+        let result = runtime
+            .run_confirmed_read(identity, ok, |_| foreground("notes.exe", "Bank"), read)
+            .await;
+        assert!(result.unwrap_err().contains("blocked"));
+        assert_eq!(reads.get(), 0);
+        runtime
+            .run_confirmed_read(identity, ok, lookup, read)
+            .await
+            .unwrap();
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn tray_pause_latch_failure_never_reopens_admission() {
+        let path = std::env::temp_dir().join(format!(
+            "omni-tray-write-failure-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let runtime = PolicyRuntime::with_revocation_latch(path.clone());
+        confirm_policy(&runtime, false, vec![]).await;
+        // A directory occupying the latch path makes the durable stop fail.
+        std::fs::create_dir(&path).unwrap();
+        let drain = runtime.begin_tray_pause();
+        assert!(runtime.current().is_err());
+        assert!(drain.await.unwrap_err().contains("not a file"));
+        assert!(runtime.current().is_err());
+        std::fs::remove_dir(path).unwrap();
+        let save = runtime.invalidate(true).await.unwrap();
+        assert!(runtime.set(save, false, vec![], true).await.is_err());
+        runtime.set(save, true, vec![], true).await.unwrap();
+        assert!(runtime.current().unwrap().capture_paused);
+    }
+
+    #[tokio::test]
+    async fn tray_pause_refuses_a_late_ack_even_before_drain_is_polled() {
+        let runtime = PolicyRuntime::default();
+        confirm_policy(&runtime, false, vec![]).await;
+        let mut stop = None;
+        let result = runtime
+            .run_confirmed_read(
+                || Ok((42, 11)),
+                |_| {
+                    stop = Some(runtime.begin_tray_pause());
+                    async { Ok(()) }
+                },
+                |_| panic!("a revoked action must not read the title"),
+                || async { Err::<(), _>("unexpected capture".into()) },
+            )
+            .await;
+        assert!(result.unwrap_err().contains("changed"));
+        assert!(runtime.current().is_err());
+        stop.unwrap().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tray_pause_precedes_queued_saves_and_cannot_toggle_back_on() {
+        let runtime = PolicyRuntime::default();
+        confirm_policy(&runtime, false, vec![]).await;
+        for _ in 0..2 {
+            let drain = runtime.begin_tray_pause();
+            assert!(runtime.current().is_err());
+            drain.await.unwrap();
+            let save = runtime.invalidate(true).await.unwrap();
+            assert!(runtime.set(save, false, vec![], true).await.is_err());
+            runtime.set(save, true, vec![], true).await.unwrap();
+            assert!(runtime.current().unwrap().capture_paused);
+        }
+        let resume = runtime.invalidate(true).await.unwrap();
+        runtime.set(resume, false, vec![], true).await.unwrap();
+        assert!(!runtime.current().unwrap().capture_paused);
+    }
+
+    #[tokio::test]
+    async fn durable_revoke_precedes_drain_and_stale_drain_cannot_erase_new_policy() {
+        let dir = std::env::temp_dir().join(format!(
+            "omni-latch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let latch = dir.join("capture-policy-revoked");
+        let runtime = PolicyRuntime::with_revocation_latch(latch.clone());
+        confirm_policy(&runtime, false, vec![]).await;
+        let gate = runtime.gate.lock().await;
+        let drain = runtime.begin_tray_pause();
+        assert!(revocation_latch_present(&latch).unwrap());
+        assert!(runtime.current().is_err());
+        drop(gate);
+        let save = runtime.invalidate(true).await.unwrap();
+        runtime.set(save, true, vec![], true).await.unwrap();
+        drain.await.unwrap();
+        assert!(runtime.current().unwrap().capture_paused);
+        assert!(!revocation_latch_present(&latch).unwrap());
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn normal_restart_and_reload_never_restore_a_previous_grant() {
+        let runtime = PolicyRuntime::default();
+        confirm_policy(&runtime, false, vec!["Bank".into()]).await;
+        assert!(!runtime.current().unwrap().capture_paused);
+        for current in [&runtime, &PolicyRuntime::default()] {
+            let startup = current.invalidate(false).await.unwrap();
+            let stale = current
+                .set(startup, false, vec!["Bank".into()], false)
+                .await;
+            assert!(stale.unwrap_err().contains("explicit grant"));
+            assert!(current.current().is_err());
+            current
+                .set(startup, true, vec!["Bank".into()], false)
+                .await
+                .unwrap();
+            assert!(current.current().unwrap().capture_paused);
+            let grant = current.invalidate(true).await.unwrap();
+            current
+                .set(grant, false, vec!["Bank".into()], true)
+                .await
+                .unwrap();
+            assert!(!current.current().unwrap().capture_paused);
+            assert!(current
+                .authorize_foreground(foreground("test.exe", "Bank"))
+                .is_err());
+        }
     }
 
     #[tokio::test]

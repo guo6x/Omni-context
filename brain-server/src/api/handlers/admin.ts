@@ -57,6 +57,25 @@ interface DumpShape {
 
 const SENSITIVE_META_KEY = /(?:api[_-]?key|token|secret|password|credential|private[_-]?key)/i;
 
+// A missing collection is not an empty collection. In replace mode the
+// transaction clears these tables before inserting any rows.
+const legacyCollections = ['entities', 'relationships', 'coreMemory', 'archivalMemory', 'notifications'] as const;
+const v2Collections = [
+  'assertions', 'discussions', 'appMeta', 'ingestionDocuments', 'ingestionChunks',
+  'entityMergeCandidates', 'entityMergeAudit', 'assertionConflictAudit', 'behaviorEvents', 'proactiveInsights',
+] as const;
+
+function completeReplacement(body: DumpShape): boolean {
+  if (typeof body.exportedAt !== 'string' || !Number.isFinite(Date.parse(body.exportedAt))) return false;
+  const validRows = (collection: typeof legacyCollections[number] | typeof v2Collections[number]) => {
+    const rows = body[collection];
+    const id = collection === 'appMeta' || collection === 'coreMemory' ? 'key' : 'id';
+    return Array.isArray(rows) && rows.every(row => typeof row?.[id] === 'string' && row[id].trim() !== '');
+  };
+  return legacyCollections.every(validRows)
+    && v2Collections.every(key => (body.version === 1 && body[key] === undefined) || validRows(key));
+}
+
 function quoteIdentifier(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
 }
@@ -292,10 +311,13 @@ export const handleAdminRoutes = [
     path: '/api/admin/import',
     handler: async (req: http.IncomingMessage, res: http.ServerResponse, ctx: RequestContext) => {
       const body = await parseBody<DumpShape & { mode?: 'merge' | 'replace' }>(req);
-      const mode = body.mode === 'replace' ? 'replace' : 'merge';
-
       if (!body || typeof body !== 'object' || ![1, EXPORT_VERSION].includes(body.version)) {
         return sendError(res, 400, `Unsupported backup version (expected 1 or ${EXPORT_VERSION})`);
+      }
+
+      const mode = body.mode === 'replace' ? 'replace' : 'merge';
+      if (mode === 'replace' && !completeReplacement(body)) {
+        return sendError(res, 400, 'Incomplete backup. No records were replaced.');
       }
 
       const counts = {
@@ -636,15 +658,16 @@ export const handleAdminRoutes = [
           counts.supplemental += await insertPortableRows(ctx, 'assertion_conflict_audit', body.assertionConflictAudit || [], mode);
           counts.supplemental += await insertPortableRows(ctx, 'behavior_events', body.behaviorEvents || [], mode);
           counts.supplemental += await insertPortableRows(ctx, 'proactive_insights', body.proactiveInsights || [], mode);
-        });
 
-        await ctx.db.reindexEntities();
-        await ctx.db.setMeta('embedding_rebuild_required', JSON.stringify({
-          required: true,
-          reason: 'portable_import_requires_profile_and_serialization_verification',
-          source: body.embeddingMetadata || null,
-          marked_at: new Date().toISOString(),
-        }));
+          // Do not report a failed restore after committing a destructive change.
+          await ctx.db.reindexEntities();
+          await ctx.db.setMeta('embedding_rebuild_required', JSON.stringify({
+            required: true,
+            reason: 'portable_import_requires_profile_and_serialization_verification',
+            source: body.embeddingMetadata || null,
+            marked_at: new Date().toISOString(),
+          }));
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return sendError(res, 500, `Import failed: ${msg}`);

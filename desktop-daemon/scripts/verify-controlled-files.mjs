@@ -32,6 +32,9 @@ const CONTROLLED = [
   'src-tauri/build.rs',
   'src-tauri/tauri.conf.json',
   'src-tauri/tauri.prod.conf.json',
+  'src-tauri/tauri.acceptance.conf.json',
+  'src-tauri/nsis/SimpChinese.nsh',
+  'src-tauri/nsis/English.nsh',
   'src-tauri/tauri.ci.conf.json',
   ...readdirSync(resolve(root, 'src-tauri', 'src')).filter((f) => f.endsWith('.rs')).map((f) => `src-tauri/src/${f}`),
 ];

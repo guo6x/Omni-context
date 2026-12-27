@@ -1,5 +1,5 @@
 export type CapturePolicyTogglePresentation =
-  | { state: 'unknown'; disabled: true; pressed?: never }
+  | { state: 'unknown' | 'pending'; disabled: true; pressed?: never }
   | { state: 'revoked'; disabled: true; pressed?: never }
   | { state: 'paused' | 'active'; disabled: boolean; pressed: boolean };
 
@@ -27,10 +27,13 @@ export function getCapturePolicyTogglePresentation(
   if (syncError) {
     return { state: 'unknown', disabled: true };
   }
+  // During resume the stored value can still say "paused" after the
+  // native gate has changed. Never advertise that stale preference.
+  if (pending) return { state: 'pending', disabled: true };
 
   return {
     state: capturePaused ? 'paused' : 'active',
-    disabled: pending,
+    disabled: false,
     pressed: capturePaused,
   };
 }

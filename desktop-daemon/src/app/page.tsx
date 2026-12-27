@@ -15,7 +15,7 @@ import HardwarePairingPanel from "@/components/HardwarePairingPanel";
 import OnboardingWizard from "@/components/OnboardingWizard";
 import RetainedPanel from "@/components/RetainedPanel";
 import ModalDialog from "@/components/ModalDialog";
-import { Zap, Settings, Minimize2, HelpCircle, Bell, X, Upload, AlertCircle, Sparkles, PictureInPicture2, Search, Scale, ChevronDown, ChevronUp, MoreHorizontal, Brain, RefreshCw } from "lucide-react";
+import { Shield, Settings, Minimize2, HelpCircle, Bell, X, Upload, AlertCircle, Sparkles, PictureInPicture2, Search, Scale, ChevronDown, ChevronUp, MoreHorizontal, Brain, RefreshCw } from "lucide-react";
 import { LogoMark } from "@/components/BrandMark";
 import { Entity, Relationship } from "@shared/types";
 import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
@@ -29,7 +29,7 @@ import WorkspaceNavigation, { WorkspaceSection } from "@/components/WorkspaceNav
 import { useConfirm } from "@/components/ConfirmDialog";
 import { apiFetch } from '@/lib/api-client';
 import { resolveNodeCap } from '@/lib/device';
-import { isCapturePolicyRevokedError } from '@/lib/capture-policy-presentation';
+import { getCapturePolicyTogglePresentation, isCapturePolicyRevokedError } from '@/lib/capture-policy-presentation';
 
 function activeElementForReturn(): HTMLElement | null {
   if (typeof document === 'undefined') return null;
@@ -66,63 +66,107 @@ async function tauriMinimize() {
   }
 }
 
-// 给悬浮 HUD 窗口推送状态。在非 Tauri 环境无副作用。
-async function pushFloatingHUD(status: string, message: string) {
-  if (typeof window === 'undefined') return;
-  try {
-    const { appWindow } = await import('@tauri-apps/api/window');
-    // emit 默认广播到所有窗口，HUD 窗口监听 `hud-update`
-    await appWindow.emit('hud-update', { status, message });
-  } catch {}
-}
+type HudStatus = 'listening' | 'processing' | 'success' | 'warning' | 'error';
+type HudMode = 'hidden' | 'manual' | 'temporary';
 
-// 切换悬浮 HUD 窗口显示
-async function toggleFloatingHUD(forceShow?: boolean) {
-  if (typeof window === 'undefined') return null;
-  try {
-    const { WebviewWindow } = await import('@tauri-apps/api/window');
-    const hudWin = WebviewWindow.getByLabel('hud');
-    if (!hudWin) return null;
-    const isVisible = await hudWin.isVisible();
-    const shouldShow = forceShow !== undefined ? forceShow : !isVisible;
-    if (shouldShow) {
-      await hudWin.show();
-      // alwaysOnTop 已配置；不抢焦点，让主窗口保留 keyboard focus
-    } else {
-      await hudWin.hide();
+// Main owns visibility. Content changes must never open a window on their own.
+function useFloatingHUD(auto: boolean, pinnedOnStart: boolean) {
+  const [visible, setVisible] = useState(false);
+  const mode = useRef<HudMode>('hidden');
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const queue = useRef(Promise.resolve());
+  const revision = useRef(0);
+  const notice = useRef<{ status: HudStatus; message: string } | null>(null);
+
+  const publish = useCallback(async () => {
+    if (typeof (window as any).__TAURI_IPC__ !== 'function') return;
+    try {
+      const { WebviewWindow } = await import('@tauri-apps/api/window');
+      // appWindow.emit targets the main window, not its sibling.
+      if (notice.current) await WebviewWindow.getByLabel('hud')?.emit('hud-update', notice.current);
+    } catch { /* The main window still presents privacy failures. */ }
+  }, []);
+  const update = useCallback((status: HudStatus, message: string) => {
+    notice.current = { status, message };
+    void publish();
+  }, [publish]);
+
+  const setMode = useCallback((next: HudMode) => {
+    if (timer.current) clearTimeout(timer.current);
+    mode.current = next;
+    // Serialize native calls. A late completion cannot replace a newer choice.
+    queue.current = queue.current.then(async () => {
+      if (mode.current !== next) return;
+      const { WebviewWindow } = await import('@tauri-apps/api/window');
+      const hud = WebviewWindow.getByLabel('hud');
+      if (!hud) throw new Error('HUD unavailable');
+      const shown = await hud.isVisible();
+      if (mode.current !== next) return;
+      if (next === 'hidden') {
+        if (shown) await invoke('set_hud_visibility', { visible: false });
+      } else if (!shown) {
+        await publish();
+        if (mode.current !== next) return;
+        await invoke('set_hud_visibility', { visible: true });
+      }
+      if (mode.current === next) setVisible(next !== 'hidden');
+    }).catch(() => {
+      if (mode.current === next) mode.current = visible ? 'manual' : 'hidden';
+    });
+  }, [publish, visible]);
+
+  const toggle = () => {
+    revision.current++;
+    setMode(mode.current === 'hidden' ? 'manual' : 'hidden');
+  };
+  const briefly = (duration: number) => {
+    if (!auto || mode.current === 'manual') return;
+    setMode('temporary');
+    timer.current = setTimeout(() => {
+      if (mode.current === 'temporary') setMode('hidden');
+    }, duration);
+  };
+  const opened = useRef(false);
+  useEffect(() => {
+    if (!auto && mode.current === 'temporary') setMode('hidden');
+    if (pinnedOnStart && !opened.current) {
+      opened.current = true;
+      setMode('manual');
     }
-    return shouldShow;
-  } catch (e) {
-    console.warn('floating HUD 控制失败', e);
-    return null;
-  }
+  }, [auto, pinnedOnStart, setMode]);
+
+  useEffect(() => {
+    if (typeof (window as any).__TAURI_IPC__ !== 'function') return;
+    const ready = listen('hud-ready', publish);
+    const hidden = listen('hud-hidden', () => {
+      revision.current++;
+      if (timer.current) clearTimeout(timer.current);
+      mode.current = 'hidden';
+      setVisible(false);
+    });
+    return () => {
+      if (timer.current) clearTimeout(timer.current);
+      for (const subscription of [ready, hidden]) subscription.then(f => f()).catch(() => {});
+    };
+  }, [publish]);
+
+  return { visible, toggle, update, briefly, revision };
 }
 
 function isHudWindowSync(): boolean {
   if (typeof window === 'undefined') return false;
   // Tauri 注入 __TAURI_METADATA__，里面 currentWindow.label === 'hud'
   const meta: any = (window as any).__TAURI_METADATA__;
-  return meta?.currentWindow?.label === 'hud';
+  return (meta?.__currentWindow ?? meta?.currentWindow)?.label === 'hud';
 }
 
 export default function Home() {
-  const [isHudWindow, setIsHudWindow] = useState<boolean>(isHudWindowSync());
-
-  // SSR/CSR mismatch 保护：客户端再确认一遍 label
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const { appWindow } = await import('@tauri-apps/api/window');
-        if (!cancelled) setIsHudWindow(appWindow.label === 'hud');
-      } catch {}
-    })();
-    return () => { cancelled = true; };
-  }, []);
-
-  if (isHudWindow) {
-    return <FloatingHUD />;
-  }
+  // Resolve the WebView identity before mounting any main-window effects.
+  // In particular, the hidden HUD must never publish a second capture policy.
+  const [isHudWindow, setIsHudWindow] = useState<boolean | null>(null);
+  useEffect(() => { setIsHudWindow(isHudWindowSync()); }, []);
+  if (isHudWindow === null) return null;
+  if (isHudWindow) return <FloatingHUD />;
 
   return <MainApp />;
 }
@@ -132,9 +176,8 @@ function MainApp() {
   // 首页「记忆亮点」：page 层轻量轮询未读洞见，让主动浮现被看见（铃铛藏在更多菜单里）
   const [insightHighlights, setInsightHighlights] = useState<Array<{ id: string; title: string; content: string }>>([]);
   const [insightsHidden, setInsightsHidden] = useState(false);
-  const [hudMessage, setHudMessage] = useState("");
-  const [hudStatus, setHudStatus] = useState<"listening" | "processing" | "success" | "warning" | "error">("listening");
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const moreButtonRef = useRef<HTMLButtonElement>(null);
   const [entities, setEntities] = useState<Entity[]>([]);
   const [relationships, setRelationships] = useState<Relationship[]>([]);
   // 总览视图节点上限（后端 300）下，实际总数 / 已显示数，用于「显示 X / 共 Y」角标
@@ -191,23 +234,24 @@ function MainApp() {
   const {
     error: capturePolicySyncError,
     pending: capturePolicySyncPending,
-    retry: retryCapturePolicySync,
-    retrying: retryingCapturePolicySync,
   } = useCapturePolicySyncStatus();
   const capturePolicyNeedsSafeRecovery = isCapturePolicyRevokedError(capturePolicySyncError);
+  const captureState = getCapturePolicyTogglePresentation(
+    settings.behavior.capturePaused, capturePolicySyncError, capturePolicySyncPending,
+  ).state;
   const { status, hasConnectedOnce, addLog, triggerPrecipitate, triggerDecision, triggerReset, refreshTrigger } = useOmniContext();
   const { t, language, setLanguage } = useTranslation();
   const toast = useToast();
-  const policySyncHudPreviousRef = useRef<{ status: typeof hudStatus; message: string } | null>(null);
+  const hud = useFloatingHUD(settings.behavior.autoHUD, settings.behavior.defaultFloatingHUD);
+  const lastHud = useRef(hud);
+  lastHud.current = hud;
+  const hudRevision = hud.revision;
 
-  // Keep an already-open floating HUD consistent with the main-window
-  // fail-closed state. The main banner remains the durable recovery surface;
-  // this broadcast only updates HUD content and never forces a window to show.
+  // Privacy changes invalidate pending feedback. A recovery must reflect the
+  // current permission, never a success from an earlier operation.
   useEffect(() => {
+    hudRevision.current++;
     if (capturePolicySyncError) {
-      if (!policySyncHudPreviousRef.current) {
-        policySyncHudPreviousRef.current = { status: hudStatus, message: hudMessage };
-      }
       const revocationUnconfirmed = capturePolicySyncError.includes('无法确认原生捕获已停止');
       const message = revocationUnconfirmed
         ? language === 'zh'
@@ -220,21 +264,17 @@ function MainApp() {
         : language === 'zh'
           ? '捕获保持拒绝，直到隐私策略同步成功。'
           : 'Capture remains blocked until the privacy policy synchronization succeeds.';
-      setHudStatus('error');
-      setHudMessage(message);
-      void pushFloatingHUD('error', message);
-      return;
+      hud.update('error', message);
+    } else {
+      hud.update(captureState === 'paused' ? 'warning' : 'listening', t('header.capture_' + captureState));
     }
+  }, [capturePolicySyncError, capturePolicyNeedsSafeRecovery, captureState, hud.update, hudRevision, language, t]);
 
-    // A successful retry clears the warning. Restore whatever the HUD was
-    // showing before the policy failure instead of leaving a stale error.
-    const previous = policySyncHudPreviousRef.current;
-    if (!previous) return;
-    policySyncHudPreviousRef.current = null;
-    setHudStatus(previous.status);
-    setHudMessage(previous.message);
-    void pushFloatingHUD(previous.status, previous.message || t('hud.welcome'));
-  }, [capturePolicySyncError, hudMessage, hudStatus, language, t]);
+  const notifyHud = (revision: number, status: HudStatus, message: string, duration = 3000) => {
+    if (revision !== hudRevision.current || capturePolicySyncError || capturePolicySyncPending) return;
+    lastHud.current.update(status, message);
+    lastHud.current.briefly(duration);
+  };
 
   const [settingsTab, setSettingsTab] = useState<'shortcuts' | 'appearance' | 'behavior' | 'llm' | 'data' | 'mcp' | 'diagnostics' | 'privacy' | 'about'>('shortcuts');
   const [showWizardForce, setShowWizardForce] = useState(false);
@@ -243,36 +283,51 @@ function MainApp() {
   const onboardingImportPendingRef = useRef(false);
   const [isLoadingGraph, setIsLoadingGraph] = useState(false);
   const graphRequestRef = useRef(0);
+  const graphNoticeRef = useRef<string | null>(null);
+  const [graphStatus, setGraphStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading');
+
+  const clearGraphNotice = useCallback(() => {
+    if (graphNoticeRef.current) toast.dismiss(graphNoticeRef.current);
+    graphNoticeRef.current = null;
+  }, [toast]);
+
+  useEffect(() => {
+    if (showSettings || showUpload) clearGraphNotice();
+  }, [showSettings, showUpload, isLoadingGraph, clearGraphNotice]);
 
   // 提到组件 scope，方便上传成功 / 手动操作后重拉
-  const fetchGraphData = useCallback(async () => {
+  const fetchGraphData = useCallback(async (manual = false) => {
     const requestId = ++graphRequestRef.current;
+    clearGraphNotice();
     setIsLoadingGraph(true);
     try {
       const response = await apiFetch('/api/graph/context', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ depth: 3, limit: resolveNodeCap(settings.appearance.graphNodeCap) }),
+        signal: AbortSignal.timeout(30000),
       });
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
       const data = await response.json();
       if (requestId !== graphRequestRef.current) return;
-      setEntities(data.entities || []);
-      setRelationships(data.relationships || []);
-      setGraphTotal(typeof data.total === 'number' ? data.total : (data.entities || []).length);
-    } catch (error) {
-      // 第一次 brain-server 还没起就别打扰用户；只在已有数据时刷新失败提示
-      if (requestId === graphRequestRef.current && entities.length > 0) {
-        toast.error(t('toast.refresh_failed'), String(error));
+      if (!Array.isArray(data?.entities) || !Array.isArray(data?.relationships)) {
+        throw new Error('Incomplete graph response');
       }
+      setEntities(data.entities);
+      setRelationships(data.relationships);
+      setGraphTotal(typeof data.total === 'number' ? data.total : data.entities.length);
+      setGraphStatus('ready');
+      if (manual) graphNoticeRef.current = toast.success(t('toast.refresh_success'));
+    } catch {
+      if (requestId !== graphRequestRef.current) return;
+      setGraphStatus('unavailable');
+      if (manual) graphNoticeRef.current = toast.error(t('toast.refresh_failed'), t('toast.refresh_retry'));
     } finally {
       if (requestId === graphRequestRef.current) setIsLoadingGraph(false);
     }
-    // toast / t / entities.length 在依赖列表里反而会抖动，这里只跟随 refreshTrigger 和节点上限
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings.appearance.graphNodeCap]);
+  }, [settings.appearance.graphNodeCap, t, toast, clearGraphNotice]);
 
   useEffect(() => {
     fetchGraphData();
@@ -323,24 +378,18 @@ function MainApp() {
     };
   }, [setShowSettings]);
 
-  // 监听托盘"暂停/恢复抓取"事件
+  // The tray is a one-way emergency stop. A repeated click or an old
+  // renderer snapshot must never turn an already paused policy back on.
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    (async () => {
-      try {
-        const { listen } = await import('@tauri-apps/api/event');
-        const res = await listen('toggle-capture-pause', () => {
-          updateBehavior({ capturePaused: !settings.behavior.capturePaused });
-        });
-        unlisten = res;
-      } catch (e) {
-        console.warn('无法监听 toggle-capture-pause 事件:', e);
-      }
-    })();
+    let active = true;
+    const listening = listen('capture-pause-requested', () => {
+      if (active) void updateBehavior({ capturePaused: true });
+    }).catch(() => undefined);
     return () => {
-      if (unlisten) unlisten();
+      active = false;
+      void listening.then(stop => stop?.());
     };
-  }, [updateBehavior, settings.behavior.capturePaused]);
+  }, [updateBehavior]);
 
   // 监听自动更新检查结果（Rust 启动后 30 秒）
   useEffect(() => {
@@ -416,7 +465,7 @@ function MainApp() {
     } finally {
       setIsLoadingDemo(false);
     }
-  }, [toast, fetchGraphData]);
+  }, [toast, fetchGraphData, t]);
 
   // 启动时 brain-server 就绪后，以及配置变更后，同步 LLM 配置到 brain-server
   useEffect(() => {
@@ -539,6 +588,7 @@ function MainApp() {
         category: s.category,
         description: t(s.description),
         action: () => {
+          if (showShortcuts) return;
           switch (s.id) {
             case 'precipitate':
               handlePrecipitate();
@@ -546,20 +596,11 @@ function MainApp() {
             case 'reset':
               handleReset();
               break;
-            case 'toggleHUD': {
-              (async () => {
-                const nextHud = await toggleFloatingHUD();
-                if (nextHud !== null) {
-                  setFloatingHudOn(nextHud);
-                  if (nextHud) {
-                    pushFloatingHUD(hudStatus || "listening", hudMessage || t('hud.welcome'));
-                  }
-                }
-              })();
+            case 'toggleHUD':
+              hud.toggle();
               break;
-            }
             case 'openSettings':
-              setShowSettings(prev => !prev);
+              setShowSettings(true);
               break;
             case 'connectHardware':
               handleConnectHardware();
@@ -574,7 +615,10 @@ function MainApp() {
       ctrl: false,
       shift: true,
       alt: false,
-      action: () => setShowShortcuts(prev => !prev),
+      action: () => {
+        if (!showShortcuts && activeElementForReturn()?.closest('[role="dialog"]')) return;
+        setShowShortcuts(prev => !prev);
+      },
       description: t('shortcuts.help_desc'),
       category: t('settings.category.view'),
     },
@@ -586,113 +630,49 @@ function MainApp() {
       return { ok: false, error: t('hud.precipitate_in_progress') };
     }
 
-    // 隐私检查 1：暂停抓取
+    if (capturePolicySyncPending || capturePolicySyncError) {
+      const message = t('hud.capture_unconfirmed');
+      toast.warning(`${message} · ${t('hud.capture_paused_hint')}`);
+      return { ok: false, error: message };
+    }
+
     if (settings.behavior.capturePaused) {
       const paused = t('hud.capture_paused');
-      setHudMessage(paused);
-      setHudStatus("warning");
-      pushFloatingHUD("warning", paused);
-      await toggleFloatingHUD(true);
-      setFloatingHudOn(true);
+      const feedback = `${paused} · ${t('hud.capture_paused_hint')}`;
+      notifyHud(hudRevision.current, 'warning', feedback);
       addLog(paused, "warning");
-      // 显示 toast 提醒用户抓屏已暂停，并提供打开设置的指引
-      const settingsHint = t('hud.capture_paused_hint') || '请在设置 → 行为中开启抓取';
-      toast.warning(paused, settingsHint);
-      if (settings.behavior.autoHUD) {
-        setTimeout(async () => {
-          await toggleFloatingHUD(false);
-          setFloatingHudOn(false);
-        }, 3000);
-      }
+      toast.warning(feedback);
       return { ok: false, error: paused };
     }
 
-    // 隐私检查 2：敏感应用排除
-    if (settings.behavior.captureBlocklist.length > 0) {
-      try {
-        const fgInfo = await invoke<{ title: string; process_name: string }>('get_foreground_window_info');
-        const lowerTitle = fgInfo.title.toLowerCase();
-        const lowerProc = fgInfo.process_name.toLowerCase();
-        for (const rule of settings.behavior.captureBlocklist) {
-          if (rule.length === 0) continue;
-          const lowerRule = rule.toLowerCase();
-          if (lowerTitle.includes(lowerRule) || lowerProc.includes(lowerRule)) {
-            const blocked = t('hud.capture_blocked').replace('{app}', fgInfo.process_name || fgInfo.title);
-            setHudMessage(blocked);
-            setHudStatus("warning");
-            pushFloatingHUD("warning", blocked);
-            await toggleFloatingHUD(true);
-            setFloatingHudOn(true);
-            addLog(blocked, "warning");
-            if (settings.behavior.autoHUD) {
-              setTimeout(async () => {
-                await toggleFloatingHUD(false);
-                setFloatingHudOn(false);
-              }, 2000);
-            }
-            return { ok: false, error: blocked };
-          }
-        }
-      } catch (e) {
-        // 获取前台窗口信息失败，继续执行（非 Windows 平台或 API 失败）
-        console.warn('get_foreground_window_info 失败，跳过敏感应用检测:', e);
-      }
-    }
+    // Window metadata and captured bytes stay in Rust. The native command
+    // checks the same authorization before each read and before submission.
 
     isPrecipitating.current = true;
 
-    const initial = t('hud.precipitate');
-    setHudMessage(initial);
-    setHudStatus("processing");
-    pushFloatingHUD("processing", initial);
-    await toggleFloatingHUD(true);
-    setFloatingHudOn(true);
-    addLog(t('shortcuts.precipitate_desc'), "info");
-
-    let finalResult: { ok: boolean; entities?: number; relationships?: number; error?: string } = { ok: false, error: 'Unknown' };
-
+    const revision = hudRevision.current;
+    // Only give feedback after Rust has finished checking the foreground.
+    addLog(t('shortcuts.precipitate_desc'), 'info');
     try {
       const result = await triggerPrecipitate();
-      finalResult = result;
-
-      if (result.ok && result.entities !== undefined && result.entities > 0) {
-        const done = t('hud.precipitate_success')
-          .replace('{entities}', String(result.entities))
-          .replace('{relationships}', String(result.relationships ?? 0));
-        setHudMessage(done);
-        setHudStatus("success");
-        pushFloatingHUD("success", done);
-      } else if (result.ok && result.entities === 0) {
-        const noContent = t('hud.precipitate_no_content');
-        setHudMessage(noContent);
-        setHudStatus("warning");
-        pushFloatingHUD("warning", noContent);
-      } else {
-        const errMsg = (result.error || 'Unknown error').slice(0, 80);
-        const failed = t('hud.precipitate_failed').replace('{error}', errMsg);
-        setHudMessage(failed);
-        setHudStatus("error");
-        pushFloatingHUD("error", failed);
+      if (!result.ok) {
+        const message = result.error === 'blocked' ? t('hud.capture_blocked')
+          : result.error === 'unconfirmed' ? t('hud.capture_unconfirmed') : t('hud.precipitate_failed');
+        const severity = result.error === 'failed' ? 'error' : 'warning';
+        notifyHud(revision, severity, message);
+        toast[severity](message);
+        return { ok: false, error: message };
       }
-    } catch (e) {
-      const errMsg = String(e).slice(0, 80);
-      const failed = t('hud.precipitate_failed').replace('{error}', errMsg);
-      setHudMessage(failed);
-      setHudStatus("error");
-      pushFloatingHUD("error", failed);
-      finalResult = { ok: false, error: errMsg };
+      const added = (result.entities ?? 0) > 0 || (result.relationships ?? 0) > 0;
+      const message = added ? t('hud.precipitate_success')
+        .replace('{entities}', String(result.entities))
+        .replace('{relationships}', String(result.relationships)) : t('hud.precipitate_no_content');
+      notifyHud(revision, added ? 'success' : 'warning', message);
+      if (!settings.behavior.autoHUD && !hud.visible) toast[added ? 'success' : 'info'](message);
+      return result;
+    } finally {
+      isPrecipitating.current = false;
     }
-
-    isPrecipitating.current = false;
-
-    if (settings.behavior.autoHUD) {
-      setTimeout(async () => {
-        await toggleFloatingHUD(false);
-        setFloatingHudOn(false);
-      }, 2000);
-    }
-
-    return finalResult;
   };
 
   // 全局热键：把需要"任意窗口前可按"的快捷键注册到系统，触发时跑最新的 handler
@@ -733,64 +713,10 @@ function MainApp() {
     setFocusEntityId(undefined);
 
     // 重置日志（保留前 3 条基线）
+    const revision = hudRevision.current;
     await triggerReset();
-
-    // HUD 反馈：绿字，1.5s 后强制隐藏（不论 autoHUD）
-    const done = t('hud.reset_done');
-    setHudMessage(done);
-    setHudStatus("success");
-    pushFloatingHUD("success", done);
-    await toggleFloatingHUD(true);
-    setFloatingHudOn(true);
-
-    setTimeout(async () => {
-      await toggleFloatingHUD(false);
-      setFloatingHudOn(false);
-    }, 1500);
+    notifyHud(revision, 'success', t('hud.reset_done'), 1800);
   };
-
-  // 悬浮 HUD 当前显示状态（用于按钮高亮）
-  const [floatingHudOn, setFloatingHudOn] = useState(false);
-  const handleToggleFloatingHUD = useCallback(async () => {
-    const next = await toggleFloatingHUD();
-    if (next !== null) {
-      setFloatingHudOn(next);
-      if (next) {
-        // 显示后推一次当前状态
-        pushFloatingHUD(hudStatus, hudMessage || t('hud.welcome'));
-      }
-    }
-  }, [hudStatus, hudMessage, t]);
-
-  useEffect(() => {
-    const timer = setTimeout(async () => {
-      setHudMessage(t('hud.welcome'));
-      setHudStatus("listening");
-      pushFloatingHUD("listening", t('hud.welcome'));
-      await toggleFloatingHUD(true);
-      setFloatingHudOn(true);
-      setTimeout(async () => {
-        await toggleFloatingHUD(false);
-        setFloatingHudOn(false);
-      }, 4000);
-    }, 1000);
-    return () => clearTimeout(timer);
-  }, []);
-
-  // 若用户在设置里开启了「默认弹出悬浮 HUD」，启动后自动显示一次
-  const floatingHudAutoShown = useState(() => ({ done: false }))[0];
-  useEffect(() => {
-    if (floatingHudAutoShown.done) return;
-    if (!settings.behavior.defaultFloatingHUD) return;
-    floatingHudAutoShown.done = true;
-    (async () => {
-      const next = await toggleFloatingHUD(true);
-      if (next) {
-        setFloatingHudOn(true);
-        pushFloatingHUD("listening", t('hud.welcome'));
-      }
-    })();
-  }, [settings.behavior.defaultFloatingHUD, floatingHudAutoShown, t]);
 
   const [showMoreMenu, setShowMoreMenu] = useState(false);
 
@@ -829,55 +755,58 @@ function MainApp() {
             </div>
           </div>
           
-          <div className="hidden xl:flex items-center gap-4 ml-8">
-            <div className="flex items-center gap-2">
-              <div className={`w-2 h-2 rounded-full ${status.brain_server_running ? 'bg-green-400' : 'bg-red-400'} animate-pulse`} />
-              <span className="text-xs text-gray-400">{t('status.brain_server')}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <div className={`w-2 h-2 rounded-full ${status.udp_listener_running ? 'bg-green-400' : 'bg-red-400'} animate-pulse`} />
-              <span className="text-xs text-gray-400">{t('status.udp_listener')}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <Zap className="w-3 h-3 text-yellow-400" />
-              <span className="text-xs text-gray-400">{t('status.shortcuts_available')}</span>
-            </div>
-          </div>
         </div>
 
         <div className="flex shrink-0 items-center gap-1 sm:gap-2 flex-wrap justify-end">
+          <button type="button" data-testid="header-privacy" data-state={captureState}
+            aria-label={t('header.capture_' + captureState) + ' · ' + t('settings.privacy_title')}
+            title={t('header.capture_' + captureState) + ' · ' + t('settings.privacy_title')}
+            onClick={() => { setSettingsTab('privacy'); setShowSettings(true); }}
+            className={`flex items-center gap-1.5 rounded-lg px-2 py-2 text-xs hover:bg-white/5 focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+              captureState === 'paused' ? 'text-slate-300' : captureState === 'active' ? 'text-cyan-300 bg-cyan-900/20'
+                : captureState === 'pending' ? 'text-slate-400' : 'text-amber-300'
+            }`}>
+            <Shield className="h-4 w-4" aria-hidden="true" />
+            <span className="hidden sm:inline">{t('header.capture_' + captureState)}</span>
+            <span className="sm:hidden">{t('header.short_' + captureState)}</span>
+          </button>
           {/* 搜索 / 问大脑 / 决策 已合并到图谱顶部的命令栏（Ctrl+K 聚焦） */}
           {/* [通用] 常驻上传按钮 */}
           <button
             onClick={() => setShowUpload(true)}
             className="flex items-center gap-1.5 px-2.5 py-1.5 text-sm text-cyan-400 hover:text-cyan-300 hover:bg-cyan-950/30 border border-cyan-800/40 rounded-lg transition-all"
             title={t('header.upload')}
+            aria-label={t('header.upload')}
           >
             <Upload className="w-4 h-4 text-cyan-400" />
             <span className="hidden lg:inline">{t('header.upload')}</span>
           </button>
           <button
-            onClick={handleToggleFloatingHUD}
+            onClick={hud.toggle}
+            aria-pressed={hud.visible}
             className={`p-2 rounded-lg transition-colors ${
-              floatingHudOn
+              hud.visible
                 ? 'text-cyan-300 bg-cyan-900/30 border border-cyan-700/40'
                 : 'text-gray-400 hover:text-white hover:bg-white/5'
             }`}
-            title={floatingHudOn ? t('header.hide_hud') : t('header.show_hud')}
-            aria-label={floatingHudOn ? t('header.hide_hud') : t('header.show_hud')}
+            title={hud.visible ? t('header.hide_hud') : t('header.show_hud')}
+            aria-label={hud.visible ? t('header.hide_hud') : t('header.show_hud')}
           >
             <PictureInPicture2 className="w-4 h-4" />
           </button>
           <button
-            onClick={() => { fetchGraphData(); toast.success('已刷新图谱'); }}
-            className="p-2 text-gray-400 hover:text-white hover:bg-white/5 rounded-lg transition-colors"
-            title="刷新图谱（看新加进来的记忆）"
-            aria-label="刷新图谱（看新加进来的记忆）"
+            data-testid="header-refresh" type="button"
+            onClick={() => void fetchGraphData(true)}
+            disabled={isLoadingGraph} aria-busy={isLoadingGraph}
+            className="p-2 text-gray-400 hover:text-white hover:bg-white/5 rounded-lg transition-colors disabled:opacity-60"
+            title={t('header.refresh_graph')}
+            aria-label={t('header.refresh_graph')}
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className={`w-4 h-4 ${isLoadingGraph ? 'motion-safe:animate-spin' : ''}`} />
           </button>
           <div className="relative">
             <button
+              ref={moreButtonRef}
               onClick={() => setShowMoreMenu(!showMoreMenu)}
               className="p-2 text-gray-400 hover:text-white hover:bg-white/5 rounded-lg transition-colors"
               title={t('nav.more')}
@@ -920,7 +849,11 @@ function MainApp() {
                     {t('nav.library')}
                   </button>
                   <button
-                    onClick={() => { setShowShortcuts(!showShortcuts); setShowMoreMenu(false); }}
+                    onClick={() => {
+                      moreButtonRef.current?.focus();
+                      setShowMoreMenu(false);
+                      setShowShortcuts(true);
+                    }}
                     className="flex w-full items-center gap-2 px-3 py-2 text-sm text-gray-300 hover:text-white hover:bg-white/10 transition-colors"
                   >
                     <HelpCircle className="w-4 h-4" />
@@ -994,19 +927,13 @@ function MainApp() {
       {/* A native-policy sync failure can be triggered from the tray while this
           window is hidden. Keep the safe-deny state visible in the main window
           until an explicit retry confirms the native policy. */}
-      {capturePolicySyncPending && (
-        <div role="status" aria-live="polite" className="border-b border-cyan-700/50 bg-cyan-950/30 px-4 py-2">
-          <div className="flex items-center gap-3 text-xs text-cyan-100">
-            <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-cyan-300" aria-hidden="true" />
-            <span className="min-w-0 flex-1">
-              {language === 'zh'
-                ? '正在由本机确认隐私策略；暂停或恢复尚未确认，已开始的捕获/提交可能仍在收尾。请等待状态确认后再判断。'
-                : 'The native privacy policy is being confirmed. Pause/resume is not confirmed yet, and an already-started capture or submission may still be finishing. Wait for confirmation before assuming its state.'}
-            </span>
-          </div>
+      {capturePolicySyncPending && !capturePolicySyncError && !showSettings && (
+        <div role="status" className="flex items-center justify-center gap-2 border-b border-white/10 px-4 py-1 text-xs text-slate-300">
+          <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          {language === 'zh' ? '正在确认隐私设置，请暂时不要使用捕获。' : 'Confirming privacy settings. Wait before using capture.'}
         </div>
       )}
-      {capturePolicySyncError && (
+      {capturePolicySyncError && !showSettings && (
         <div
           data-testid="capture-policy-sync-alert"
           role="alert"
@@ -1052,27 +979,15 @@ function MainApp() {
                 >
                   {language === 'zh' ? '退出 Omni-Context' : 'Exit Omni-Context'}
                 </button>
-              ) : !capturePolicyNeedsSafeRecovery && <button
-                type="button"
-                onClick={() => void retryCapturePolicySync()}
-                disabled={retryingCapturePolicySync || capturePolicySyncPending}
-                aria-busy={retryingCapturePolicySync}
-                data-testid="capture-policy-sync-retry"
-                className="inline-flex items-center gap-2 rounded-md border border-amber-500/80 px-3 py-1.5 text-xs font-medium text-amber-100 transition-colors hover:bg-amber-900/60 disabled:cursor-wait disabled:opacity-60"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${retryingCapturePolicySync ? 'animate-spin' : ''}`} aria-hidden="true" />
-                {retryingCapturePolicySync
-                  ? (language === 'zh' ? '正在重试…' : 'Retrying…')
-                  : (language === 'zh' ? '重试同步' : 'Retry sync')}
-              </button>}
-              {!capturePolicySyncError.includes('无法确认原生捕获已停止') && <button
+              ) : null}
+              <button
                 type="button"
                 onClick={() => { setSettingsTab('privacy'); setShowSettings(true); }}
                 data-testid="capture-policy-sync-open-settings"
                 className="rounded-md px-2 py-1.5 text-xs text-amber-200/90 transition-colors hover:bg-amber-900/40 hover:text-amber-100"
               >
                 {language === 'zh' ? '打开隐私设置' : 'Open privacy settings'}
-              </button>}
+              </button>
             </div>
           </div>
         </div>
@@ -1090,6 +1005,7 @@ function MainApp() {
           </div>
         )}
         <GraphViewer
+          themeId={settings.appearance.theme}
           entities={entities}
           relationships={relationships}
           askRequest={askRequest}
@@ -1098,6 +1014,27 @@ function MainApp() {
           onDataChanged={fetchGraphData}
           focusEntityId={focusEntityId}
           onFocusEntityReset={() => setFocusEntityId(undefined)}
+          emptyView={
+            graphStatus === 'unavailable' && status.brain_server_running ? (
+              <div role="status" className="mx-auto my-8 max-w-lg px-5 text-center text-sm text-slate-300">
+                <p>{t('empty.unavailable')}</p>
+                <button type="button" onClick={() => void fetchGraphData(true)} disabled={isLoadingGraph}
+                  className="mt-3 rounded-lg border border-cyan-500/40 px-4 py-2 text-cyan-300 disabled:opacity-50">
+                  {t('cmd.history_retry')}
+                </button>
+              </div>
+            ) : graphStatus === 'ready' && graphTotal === 0 && !emptyDismissed && status.brain_server_running ? (
+              <EmptyState
+                onLoadDemo={handleLoadDemo}
+                isLoadingDemo={isLoadingDemo}
+                onUploadClick={() => setShowUpload(true)}
+                onShowDecisionLog={() => { setWorkspaceSection("journey"); setShowDecisionLog(true); }}
+                onConnectMcp={() => { setSettingsTab('mcp'); setShowSettings(true); }}
+                onShowShortcuts={() => setShowShortcuts(true)}
+                onDismiss={() => setEmptyDismissed(true)}
+              />
+            ) : null
+          }
         />
 
         {graphTotal > entities.length && entities.length > 0 && (
@@ -1132,18 +1069,6 @@ function MainApp() {
               </button>
             </div>
           </div>
-        )}
-
-        {entities.length === 0 && !emptyDismissed && (
-          <EmptyState
-            onLoadDemo={handleLoadDemo}
-            isLoadingDemo={isLoadingDemo}
-            onUploadClick={() => setShowUpload(true)}
-            onShowDecisionLog={() => { setWorkspaceSection("journey"); setShowDecisionLog(true); }}
-            onConnectMcp={() => { setSettingsTab('mcp'); setShowSettings(true); }}
-            onShowShortcuts={() => setShowShortcuts(true)}
-            onDismiss={() => setEmptyDismissed(true)}
-          />
         )}
 
         <RetainedPanel visible={showUpload} name="upload" modal>
@@ -1194,7 +1119,7 @@ function MainApp() {
         </RetainedPanel>
 
         {showShortcuts && (
-          <ShortcutsHelp 
+          <ShortcutsHelp
             shortcuts={settings.keyboardShortcuts.map((s) => {
               const current = s.current.toLowerCase();
               return {
@@ -1203,11 +1128,11 @@ function MainApp() {
                 ctrl: current.includes('ctrl') || current.includes('cmd'),
                 shift: current.includes('shift'),
                 alt: current.includes('alt'),
-                category: t(`settings.category.${s.category.toLowerCase()}`),
+                global: GLOBAL_SHORTCUT_IDS.includes(s.id),
                 description: t(s.description),
               };
-            })} 
-            onClose={() => setShowShortcuts(false)} 
+            })}
+            onClose={() => setShowShortcuts(false)}
           />
         )}
 
@@ -1221,6 +1146,7 @@ function MainApp() {
             onUpdateBehavior={updateBehavior}
             onUpdateLlmProvider={updateLlmProvider}
             onUpdateLanguage={setLanguage}
+            onRestored={fetchGraphData}
             onClose={() => setShowSettings(false)}
             defaultTab={settingsTab}
           />

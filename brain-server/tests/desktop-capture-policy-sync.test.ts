@@ -82,6 +82,66 @@ const defaults = {
 };
 
 describe('native capture-policy settings synchronization', () => {
+  it('denies a different policy written between explicit save and native publication', async () => {
+    const expected = JSON.stringify({ behavior: { capturePaused: true, captureBlocklist: ['Vault'] } });
+    const synchronizer = createCapturePolicySynchronizer({
+      readPersistedSettings: () => JSON.stringify({ behavior: { capturePaused: false, captureBlocklist: [] } }),
+      invokeNative, defaults,
+    });
+    await expect(synchronizer.withExclusive((publish) => publish(expected))).rejects.toThrow();
+    expect(synchronizer.isActive()).toBe(false);
+    expect(messages.map((m) => m.cmd)).toEqual(['invalidate_capture_policy', 'invalidate_capture_policy']);
+  });
+
+  it('restores exclusions but never a previous active grant on a fresh launch or reload', async () => {
+    const persisted = JSON.stringify({ behavior: { capturePaused: false, captureBlocklist: ['Vault'] } });
+    const newSession = () => createCapturePolicySynchronizer({
+      readPersistedSettings: () => persisted, invokeNative, defaults,
+    });
+    const first = newSession();
+    expect(await first.sync(true)).toBe(true);
+    expect(first.canConfirm(1)).toBe(true);
+    const next = newSession();
+    expect(await next.sync()).toBe(true);
+    expect(messages[3]).toMatchObject({
+      capturePaused: true, captureBlocklist: ['Vault'], explicitConfirmation: false,
+    });
+    expect(next.isActive()).toBe(false);
+    expect(next.canConfirm(2)).toBe(false);
+    expect(await next.sync(true)).toBe(true);
+    expect(next.isActive()).toBe(true);
+    expect(next.canConfirm(3)).toBe(true);
+    expect(await next.sync()).toBe(true);
+    expect(next.isActive()).toBe(false);
+    expect(next.canConfirm(4)).toBe(false);
+  });
+
+  it('only answers a live capture check for the exact acknowledged and still persisted active policy', async () => {
+    const enabled = JSON.stringify({ behavior: { capturePaused: false, captureBlocklist: ['Mail'] } });
+    let persisted: string | null = enabled;
+    const synchronizer = createCapturePolicySynchronizer({
+      readPersistedSettings: () => persisted,
+      invokeNative, defaults,
+    });
+    expect(synchronizer.canConfirm(1)).toBe(false);
+    expect(await synchronizer.sync(true)).toBe(true);
+    expect(synchronizer.canConfirm(1)).toBe(true);
+    expect(synchronizer.canConfirm(2)).toBe(false);
+    for (persisted of [null, '{', enabled.replace('Mail', 'Bank'), enabled.replace('false', 'true')]) {
+      expect(synchronizer.canConfirm(1)).toBe(false);
+    }
+    persisted = enabled;
+    ipcHandler = async () => { throw new Error('disconnected'); };
+    const revoke = synchronizer.invalidate();
+    expect(synchronizer.canConfirm(1)).toBe(false);
+    await expect(revoke).rejects.toBeInstanceOf(NativeCaptureRevocationUnconfirmedError);
+    expect(synchronizer.canConfirm(1)).toBe(false);
+    ipcHandler = async () => undefined;
+    persisted = enabled.replace('false', 'true');
+    expect(await synchronizer.sync(true)).toBe(true);
+    expect(synchronizer.canConfirm(2)).toBe(false);
+  });
+
   it('serializes concurrent startup syncs and rereads the latest persisted snapshot', async () => {
     const firstStarted = deferred<IpcMessage>();
     const finishFirst = deferred<void>();
@@ -116,7 +176,7 @@ describe('native capture-policy settings synchronization', () => {
     persisted = JSON.stringify({ behavior: { capturePaused: true, captureBlocklist: ['new'] } });
     await Promise.resolve();
 
-    expect(firstMessage).toMatchObject({ capturePaused: false, captureBlocklist: ['old'] });
+    expect(firstMessage).toMatchObject({ capturePaused: true, captureBlocklist: ['old'] });
     expect(messages.filter((message) => message.cmd === 'sync_capture_policy')).toHaveLength(1);
     finishFirst.resolve();
     expect(await Promise.all([first, second])).toEqual([true, true]);
@@ -200,9 +260,9 @@ describe('native capture-policy settings synchronization', () => {
       'sync_capture_policy',
       'invalidate_capture_policy',
     ]);
-    // Tauri v1 rejects invoke promises with the native error payload, which
-    // may be a string rather than a JavaScript Error instance.
-    expect(results[0]).toEqual(expect.any(String));
+    // Preserve Tauri's string rejection in the typed safe-recovery error.
+    expect(results[0]).toBeInstanceOf(CapturePolicyReconfirmationRequiredError);
+    expect(String(results[0])).toContain('fixture native policy rejected');
 
     persisted = JSON.stringify({ behavior: { capturePaused: true, captureBlocklist: ['updated'] } });
     expect(await synchronizer.sync()).toBe(true);
@@ -246,7 +306,7 @@ describe('native capture-policy settings synchronization', () => {
       invokeNative,
       defaults,
     });
-    expect(await firstProcess.sync()).toBe(true);
+    expect(await firstProcess.sync(true)).toBe(true);
     expect(nativePolicy?.capturePaused).toBe(false);
 
     // A user requests pause. Native revoke is durable before the WebView save;
@@ -274,7 +334,7 @@ describe('native capture-policy settings synchronization', () => {
         isNativeRuntime: true,
         nativePolicyAlreadyInvalidated: true,
         invalidateCapturePolicy: () => firstProcess.invalidate(),
-        syncCapturePolicy: () => firstProcess.withExclusive((syncLatestPolicy) => syncLatestPolicy()),
+        syncCapturePolicy: (expected) => firstProcess.withExclusive((syncLatestPolicy) => syncLatestPolicy(expected)),
       }),
     );
     expect(failedSave.ok).toBe(false);
@@ -366,7 +426,7 @@ describe('native capture-policy settings synchronization', () => {
       timeoutMs: 20,
     });
 
-    const staleSync = synchronizer.sync();
+    const staleSync = synchronizer.sync(true);
     await staleSyncStarted.promise;
     persisted = JSON.stringify({ behavior: { capturePaused: true, captureBlocklist: ['Bank'] } });
     expect(await staleSync).toBe(false);
@@ -451,7 +511,7 @@ describe('native capture-policy settings synchronization', () => {
     expect(messages[0].cmd).toBe('invalidate_capture_policy');
     expect(messages[1]).toMatchObject({ capturePaused: true, captureBlocklist: ['KeePass', 'Bank'], expectedGeneration: 1 });
     persisted = JSON.stringify({ behavior: { capturePaused: false, captureBlocklist: [] } });
-    await synchronizer.sync();
+    await synchronizer.sync(true);
     expect(messages[3]).toMatchObject({ capturePaused: false, captureBlocklist: [], expectedGeneration: 2 });
   });
 

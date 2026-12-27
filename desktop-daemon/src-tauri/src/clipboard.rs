@@ -2,6 +2,16 @@ use anyhow::Result;
 use arboard::Clipboard;
 use serde::{Deserialize, Serialize};
 
+fn open_clipboard() -> Result<Clipboard> {
+    anyhow::ensure!(
+        !crate::low_resource_evaluation_enabled(
+            std::env::var("OMNI_EVALUATION_MODE").ok().as_deref()
+        ),
+        "physical clipboard access disabled in evaluation mode"
+    );
+    Clipboard::new().map_err(|e| anyhow::anyhow!("无法访问剪贴板: {}", e))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ClipboardContent {
     pub text: Option<String>,
@@ -10,7 +20,7 @@ pub struct ClipboardContent {
 }
 
 pub async fn get_clipboard_content() -> Result<Option<String>> {
-    let mut clipboard = Clipboard::new().map_err(|e| anyhow::anyhow!("无法访问剪贴板: {}", e))?;
+    let mut clipboard = open_clipboard()?;
 
     match clipboard.get_text() {
         Ok(text) => {
@@ -25,7 +35,7 @@ pub async fn get_clipboard_content() -> Result<Option<String>> {
 }
 
 pub async fn get_clipboard_detailed() -> Result<ClipboardContent> {
-    let mut clipboard = Clipboard::new().map_err(|e| anyhow::anyhow!("无法访问剪贴板: {}", e))?;
+    let mut clipboard = open_clipboard()?;
 
     let text = match clipboard.get_text() {
         Ok(t) => {
@@ -60,7 +70,7 @@ pub async fn get_clipboard_detailed() -> Result<ClipboardContent> {
 }
 
 pub async fn set_clipboard_text(text: String) -> Result<()> {
-    let mut clipboard = Clipboard::new().map_err(|e| anyhow::anyhow!("无法访问剪贴板: {}", e))?;
+    let mut clipboard = open_clipboard()?;
 
     clipboard
         .set_text(&text)
@@ -72,7 +82,7 @@ pub async fn set_clipboard_text(text: String) -> Result<()> {
 }
 
 pub async fn clear_clipboard() -> Result<()> {
-    let mut clipboard = Clipboard::new().map_err(|e| anyhow::anyhow!("无法访问剪贴板: {}", e))?;
+    let mut clipboard = open_clipboard()?;
 
     clipboard
         .set_text("")

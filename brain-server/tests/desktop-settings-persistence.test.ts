@@ -289,6 +289,24 @@ describe('cross-window settings persistence', () => {
     expect(invalidations).toBe(2);
   });
 
+  it('revokes instead of treating another writer’s policy as the user’s confirmation', async () => {
+    const original = { appearance: { theme: 'dark' }, behavior: { ...defaults, capturePaused: false } };
+    const storage = createStorage(original);
+    const events: string[] = [];
+    const result = await persistSettingsWhileLocked(options(
+      storage,
+      (current) => ({ ...current, behavior: { ...current.behavior, capturePaused: true } }),
+      async () => {
+        events.push('publish');
+        storage.setItem(storageKey, JSON.stringify(original));
+      },
+      async () => { events.push('invalidate'); },
+    ));
+    expect(result.ok).toBe(false);
+    expect(result.error).toBeInstanceOf(CapturePolicySaveNotAppliedError);
+    expect(events).toEqual(['invalidate', 'publish', 'invalidate']);
+  });
+
   it('revokes native capture again when the final read fails after policy publication', async () => {
     const original: FixtureSettings = {
       appearance: { theme: 'dark' },
@@ -304,7 +322,7 @@ describe('cross-window settings persistence', () => {
       getItem: (key: string) => {
         reads += 1;
         events.push(`read-${reads}`);
-        if (reads === 3) throw new Error('final settings read failed');
+        if (reads === 2) throw new Error('final settings read failed');
         return backingStorage.getItem(key);
       },
       setItem: (key: string, value: string) => {
@@ -340,7 +358,7 @@ describe('cross-window settings persistence', () => {
     expect(result.error).toBeInstanceOf(CapturePolicySaveNotAppliedError);
     expect(capturePolicySyncErrorFromSave(true, result)).toBe(result.error);
     expect(JSON.parse(backingStorage.getItem(storageKey) as string).behavior.capturePaused).toBe(true);
-    expect(reads).toBe(3);
+    expect(reads).toBe(2);
     expect(publications).toBe(1);
     expect(revocations).toBe(2);
     expect(events).toEqual([
@@ -349,7 +367,6 @@ describe('cross-window settings persistence', () => {
       'persist',
       'publish',
       'read-2',
-      'read-3',
       'invalidate-2',
     ]);
   });

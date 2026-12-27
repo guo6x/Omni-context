@@ -94,26 +94,14 @@ export function useOmniContext() {
   const triggerPrecipitate = useCallback(async (): Promise<{ ok: boolean; entities?: number; relationships?: number; error?: string }> => {
     addLog("开始执行沉淀操作...", "info");
     try {
-      addLog("正在捕获屏幕与剪贴板...", "info");
-      const screenshot = await invoke<string>("capture_screen");
-      const clipboard = await invoke<string>("get_clipboard");
-
-      addLog("正在通过 Brain Server (LLM) 进行深度图谱提取...", "info");
-      const response = await apiFetch('/api/graph/extract', {
-        method: "POST",
-        body: JSON.stringify({
-          screenshot,
-          clipboard,
-        }),
-      });
-
-      if (!response.ok) {
-        throw new Error(`Brain Server 返回错误: ${response.statusText}`);
+      // The loopback endpoint returns numeric database deltas, not arrays.
+      // Only counts cross the WebView boundary, never clipboard or image data.
+      const result = await invoke<{ entities: number; relationships: number }>("capture_and_extract");
+      if (!Number.isSafeInteger(result.entities) || !Number.isSafeInteger(result.relationships)) {
+        throw new Error('invalid extraction result');
       }
-
-      const result = await response.json();
-      const entityCount = Array.isArray(result.entities) ? result.entities.length : 0;
-      const relationshipCount = Array.isArray(result.relationships) ? result.relationships.length : 0;
+      const entityCount = Math.max(0, result.entities);
+      const relationshipCount = Math.max(0, result.relationships);
       addLog(`提取成功！新增节点: ${entityCount}, 关系: ${relationshipCount}`, "success");
 
       // 触发 React 重新拉取 Graph 数据
@@ -122,9 +110,12 @@ export function useOmniContext() {
       return { ok: true, entities: entityCount, relationships: relationshipCount };
 
     } catch (error) {
-      console.error(error);
-      addLog(`沉淀操作失败: ${String(error)}`, "error");
-      return { ok: false, error: String(error) };
+      // Native failures can include local paths. Only fixed outcomes may leave the hook.
+      const reason = String(error);
+      const code = reason.includes('blocked for the foreground') ? 'blocked'
+        : /foreground|authorization|policy|paused|privacy|capture denied/i.test(reason) ? 'unconfirmed' : 'failed';
+      addLog('未确认本次捕获结果', 'warning');
+      return { ok: false, error: code };
     }
   }, [addLog]);
 

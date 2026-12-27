@@ -53,11 +53,20 @@ describe('capture-policy toggle presentation', () => {
     )).toEqual({ state: 'revoked', disabled: true });
   });
 
-  it('disables a known toggle while synchronization is pending', () => {
-    expect(getCapturePolicyTogglePresentation(true, null, true)).toEqual({
-      state: 'paused',
-      disabled: true,
-      pressed: true,
+  it('does not claim either stored state while the native confirmation is pending', () => {
+    for (const paused of [true, false]) {
+      expect(getCapturePolicyTogglePresentation(paused, null, true)).toEqual({
+        state: 'pending', disabled: true,
+      });
+    }
+  });
+
+  it('exposes the stored state only after confirmation', () => {
+    expect(getCapturePolicyTogglePresentation(true, null, false)).toEqual({
+      state: 'paused', disabled: false, pressed: true,
+    });
+    expect(getCapturePolicyTogglePresentation(false, null, false)).toEqual({
+      state: 'active', disabled: false, pressed: false,
     });
   });
 });

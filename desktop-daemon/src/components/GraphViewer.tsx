@@ -11,8 +11,7 @@ import { createDiscussionSession, createPendingDecisionWriteGate, saveDiscussion
 import { createAskAnswerBookmark, normalizePersistedAnswerTurns, type PersistedAnswerTurn } from '@/lib/answer-turn-compat';
 import { createRequestDeadline, type RequestDeadlineResult } from '@/lib/request-deadline';
 import { getRelationshipStyle } from '@/lib/relationship-styles';
-import { useSettings } from "@/hooks/useSettings";
-import { THEMES, NODE_TYPE_TO_THEME_KEY } from "@/lib/themes";
+import { THEMES, NODE_TYPE_TO_THEME_KEY, type ThemeId } from "@/lib/themes";
 
 const ASK_REQUEST_TIMEOUT_MS = 30_000;
 
@@ -228,6 +227,8 @@ type SourcePreview = {
 
 
 interface GraphViewer3DProps {
+  themeId: ThemeId;
+  emptyView?: React.ReactNode;
   entities: Entity[];
   relationships: Relationship[];
   onDataChanged?: () => void;
@@ -247,14 +248,14 @@ export default function GraphViewer3D({
   askRequest,
   onReviewDecisions,
   onOpenLlmSettings,
+  themeId,
+  emptyView,
 }: GraphViewer3DProps) {
   const { t, language } = useTranslation();
+  const hasEntities = entities.length > 0;
   const toast = useToast();
 
-  const { settings } = useSettings();
-  const currentTheme = useMemo(() => {
-    return THEMES[settings.appearance.theme] || THEMES['neutral-dark'];
-  }, [settings.appearance.theme]);
+  const currentTheme = THEMES[themeId] || THEMES['neutral-dark'];
 
   const getThemeColor = useCallback((type: string) => {
     const themeKey = NODE_TYPE_TO_THEME_KEY[type] || 'concept';
@@ -455,6 +456,7 @@ export default function GraphViewer3D({
 
   // 动态加载 3D 图谱库
   useEffect(() => {
+    if (!hasEntities) return;
     const loadGraph = async () => {
       setGraphLoadError(null);
       try {
@@ -486,7 +488,7 @@ export default function GraphViewer3D({
       }
     };
     loadGraph();
-  }, [is3D, toast, t]);
+  }, [hasEntities, is3D, toast, t]);
 
   // 监听图谱容器尺寸变化，显式喂给 ForceGraph，避免右侧面板增减导致画布半边消失
   useEffect(() => {
@@ -2034,7 +2036,7 @@ export default function GraphViewer3D({
       {/* 图谱主区域 */}
       <div className="relative min-w-0 flex-1" ref={containerRef}>
         {/* Keep the command bar and its input mounted while the optional graph engine loads. */}
-        {graphLoadError ? (
+        {graphLoadError && hasEntities ? (
           <div data-testid="graph-engine-error" role="alert" className="absolute inset-0 z-[6] flex items-center justify-center bg-[#0a0b12]/95 px-6">
             <div className="max-w-md rounded-xl border border-red-500/20 bg-gray-950/95 p-5 text-center shadow-2xl">
               <div className="mb-2 text-sm text-red-400">{t('graph.load_engine_failed')}</div>
@@ -2060,9 +2062,11 @@ export default function GraphViewer3D({
         ) : null}
         {/* 控制栏 + 时间轴：统一放进 top 容器纵向堆叠，时间轴自然落在控制栏下方，
             不再用 top-[60px] 魔法数字，避免与摘要行重叠 */}
-        <div data-testid="graph-toolbar" className={`absolute top-4 left-4 right-4 z-30 isolate flex flex-col gap-2 ${gAnswer ? 'max-md:hidden' : ''}`}>
+        <div data-testid="graph-toolbar" className={`z-30 isolate flex flex-col gap-2 ${gAnswer ? 'max-md:hidden' : ''} ${
+          hasEntities ? 'absolute top-4 left-4 right-4' : 'relative mx-auto h-full w-full max-w-3xl px-4 pt-4'
+        }`}>
         {/* 命令栏：问大脑 / 决策 / 找节点 的统一入口，回答出现在右栏答案卡 */}
-        <div className="relative">
+        <div className="relative z-10 shrink-0">
           <div className="flex items-center gap-2.5 rounded-xl border border-cyan-500/25 bg-gray-950/85 px-3.5 py-2.5 shadow-2xl shadow-cyan-950/20 backdrop-blur-sm">
             <Brain className="h-4 w-4 shrink-0 text-cyan-300" />
             <input
@@ -2076,7 +2080,7 @@ export default function GraphViewer3D({
               onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitCommand(); } }}
               placeholder={t('cmd.placeholder')}
               disabled={gSaving}
-              className="w-full bg-transparent text-sm text-gray-100 placeholder:text-gray-500 outline-none"
+              className="min-w-0 flex-1 bg-transparent text-sm text-gray-100 placeholder:text-gray-500 outline-none"
             />
             <button data-testid="ask-history-button" onClick={openHistory} disabled={gSaving} title={t('cmd.history')} aria-label={t('cmd.history')} className={`flex shrink-0 items-center gap-1 text-xs transition-colors hover:text-cyan-200 disabled:opacity-30 ${histOpen ? 'text-cyan-300' : 'text-gray-400'}`}>
               <History className="h-4 w-4" />
@@ -2090,7 +2094,7 @@ export default function GraphViewer3D({
               </button>
             )}
           </div>
-          {cmdFocused && (cmdInput.trim() ? cmdMatches.length > 0 : true) && (
+          {hasEntities && cmdFocused && (cmdInput.trim() ? cmdMatches.length > 0 : true) && (
             <div className="absolute left-0 right-0 top-full z-30 mt-1.5 rounded-xl border border-white/10 bg-gray-950/95 p-2 shadow-2xl shadow-black/40 backdrop-blur-sm">
               {cmdInput.trim() ? (
                 <>
@@ -2154,7 +2158,13 @@ export default function GraphViewer3D({
             </div>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        {!hasEntities && !gAnswer && !histOpen && emptyView && (
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-5" data-testid="empty-library">
+            {emptyView}
+          </div>
+        )}
+        {hasEntities && (
+        <div data-testid="graph-filters" className="flex flex-wrap items-center gap-2">
           <div className="flex min-w-[260px] flex-1 max-w-md items-center gap-2 rounded-lg border border-white/10 bg-gray-950/90 px-3 py-2 shadow-2xl shadow-black/30">
             <Search className="h-4 w-4 text-cyan-400" />
             <input
@@ -2265,8 +2275,9 @@ export default function GraphViewer3D({
           </div>
         </div>
 
+        )}
         {/* 时间轴面板：在控制栏正下方，随其换行高度自然下移 */}
-        {showTimeSlider && timeBounds && (
+        {hasEntities && showTimeSlider && timeBounds && (
           <div className="flex items-center gap-3 rounded-lg border border-white/10 bg-gray-950/95 px-4 py-2.5 shadow-2xl shadow-black/30">
             <Clock className="h-4 w-4 shrink-0 text-cyan-400" />
             <input
@@ -3090,7 +3101,7 @@ export default function GraphViewer3D({
         </aside>
       )}
 
-      {!selectedNode && !gAnswer && (
+      {hasEntities && !selectedNode && !gAnswer && (
         <aside className="hidden w-80 shrink-0 border-l border-white/10 bg-gray-950/95 p-4 md:flex md:flex-col md:gap-4">
           <div className="flex-1 min-h-0 flex flex-col gap-4 overflow-y-auto">
           <div>

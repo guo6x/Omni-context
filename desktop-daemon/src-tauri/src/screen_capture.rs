@@ -4,6 +4,18 @@ use image::ImageFormat;
 use screenshots::Screen;
 use serde::Serialize;
 
+// Also guard the physical device boundary. Evaluation runs never take a
+// screenshot, even if a future caller forgets the foreground policy gate.
+fn require_desktop_access() -> Result<()> {
+    anyhow::ensure!(
+        !crate::low_resource_evaluation_enabled(
+            std::env::var("OMNI_EVALUATION_MODE").ok().as_deref()
+        ),
+        "physical display access disabled in evaluation mode"
+    );
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 pub struct ScreenCaptureResult {
     pub width: u32,
@@ -13,6 +25,7 @@ pub struct ScreenCaptureResult {
 }
 
 pub async fn capture_screen() -> Result<Vec<u8>> {
+    require_desktop_access()?;
     let screens = Screen::all().map_err(|e| anyhow::anyhow!("获取屏幕列表失败: {}", e))?;
 
     if screens.is_empty() {
@@ -20,7 +33,8 @@ pub async fn capture_screen() -> Result<Vec<u8>> {
     }
 
     let primary_screen = screens
-        .first()
+        .iter()
+        .find(|screen| screen.display_info.is_primary)
         .ok_or_else(|| anyhow::anyhow!("无法获取主显示器"))?;
 
     let width = primary_screen.display_info.width;
@@ -51,6 +65,7 @@ pub async fn capture_screen() -> Result<Vec<u8>> {
 }
 
 pub async fn capture_all_screens() -> Result<Vec<ScreenCaptureResult>> {
+    require_desktop_access()?;
     let screens = Screen::all().map_err(|e| anyhow::anyhow!("获取屏幕列表失败: {}", e))?;
 
     if screens.is_empty() {
@@ -117,6 +132,7 @@ pub async fn capture_screen_base64() -> Result<String> {
 }
 
 pub async fn capture_screen_region(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<u8>> {
+    require_desktop_access()?;
     let screens = Screen::all().map_err(|e| anyhow::anyhow!("获取屏幕列表失败: {}", e))?;
 
     if screens.is_empty() {
@@ -124,7 +140,8 @@ pub async fn capture_screen_region(x: i32, y: i32, width: u32, height: u32) -> R
     }
 
     let primary_screen = screens
-        .first()
+        .iter()
+        .find(|screen| screen.display_info.is_primary)
         .ok_or_else(|| anyhow::anyhow!("无法获取主显示器"))?;
 
     println!(

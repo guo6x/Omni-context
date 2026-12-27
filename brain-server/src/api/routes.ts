@@ -214,23 +214,34 @@ export class ApiRouter {
 
 export async function parseBody<T>(req: http.IncomingMessage): Promise<T> {
   return new Promise((resolve, reject) => {
+    // A network chunk can end in the middle of a character. Never silently
+    // save replacement characters in a restored backup or imported text.
+    const decoder = new TextDecoder('utf-8', { fatal: true });
     let body = '';
     let bytes = 0;
     let settled = false;
 
     req.on('data', chunk => {
-      bytes += chunk.length;
+      if (settled) return;
+      const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      bytes += buffer.length;
       if (bytes > MAX_BODY_BYTES) {
         settled = true;
         reject(new HttpError(413, `Request body too large. Limit is ${MAX_BODY_BYTES} bytes.`));
         req.destroy();
         return;
       }
-      body += chunk.toString();
+      try {
+        body += decoder.decode(buffer, { stream: true });
+      } catch {
+        settled = true;
+        reject(new HttpError(400, 'Invalid UTF-8 request body'));
+      }
     });
     req.on('end', () => {
       if (settled) return;
       try {
+        body += decoder.decode();
         if (body && !String(req.headers['content-type'] || '').includes('application/json')) {
           reject(new HttpError(415, 'Content-Type must be application/json'));
           return;
