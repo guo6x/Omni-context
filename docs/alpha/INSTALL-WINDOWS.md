@@ -4,13 +4,13 @@
 
 ## 安装前
 
-- 仅接收邀请人私下提供的安装包。文件名应为 `Omni-Context-Alpha_0.1.2_6e6eab2b_x64-setup.exe`。本包没有发布到公开下载站，也没有自动更新。不要从搜索结果或旧版下载链接替代。
-- 本轮使用 [GitHub 源码 6e6eab2b](https://github.com/guo6x/Omni-context/commit/6e6eab2bf51871e49ecc829f9e6f3f5bfa4d2eb3)。校验值需通过你与邀请人已确认的渠道核对。可以请邀请人陪同核验，不需要安装开发工具。
-- SHA-256 应为 `8125E83111AFF71C575CA4B02A02443F9A9B9E3A5F1A7C9A0BB8EC81E911CE24`。若需自行核验，可在安装包所在文件夹打开 PowerShell，仅运行下方读取文件的命令。
+- 仅接收邀请人私下提供的安装包。文件名应为 `Omni-Context-Alpha_0.1.2_2bc029d4_x64-setup.exe`。本包没有发布到公开下载站，也没有自动更新。不要从搜索结果或旧版下载链接替代。
+- 本轮使用 [GitHub 源码 2bc029d4](https://github.com/guo6x/Omni-context/commit/2bc029d4dba67833d44e2e1349ad2f646b3227a9)。校验值需通过你与邀请人已确认的渠道核对。可以请邀请人陪同核验，不需要安装开发工具。
+- SHA-256 应为 `660CC7A560D558DE32AAB2C1CCD61E4C9CDBB73D4F211799515C1F7228B0B581`。若需自行核验，可在安装包所在文件夹打开 PowerShell，仅运行下方读取文件的命令。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath '.\Omni-Context-Alpha_0.1.2_6e6eab2b_x64-setup.exe'
-Get-AuthenticodeSignature -LiteralPath '.\Omni-Context-Alpha_0.1.2_6e6eab2b_x64-setup.exe' | Select-Object Status
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\Omni-Context-Alpha_0.1.2_2bc029d4_x64-setup.exe'
+Get-AuthenticodeSignature -LiteralPath '.\Omni-Context-Alpha_0.1.2_2bc029d4_x64-setup.exe' | Select-Object Status
 ```
 
 **未签名**（`NotSigned`）。校验值相同只说明你拿到的文件和验收文件一致。Windows 仍可能提示未知发布者。来源不清、校验不符、出现意外提权提示，或 Defender、SmartScreen 阻止运行时，请停止并联系邀请人。不要关闭保护或绕过拦截。
