@@ -2,7 +2,10 @@
   "$schema": "https://schema.tauri.app/config/1.0.0",
   "build": {
     "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "node scripts/offline-models.cjs --verify src-tauri/brain-server/models",
+    "beforeBuildCommand": {
+      "cwd": "..",
+      "script": "node scripts/offline-models.cjs --verify src-tauri/brain-server/models"
+    },
     "devPath": "http://localhost:3000",
     "distDir": "../out"
   },
