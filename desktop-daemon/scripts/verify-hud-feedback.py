@@ -37,10 +37,15 @@ INIT = """() => {
       if (msg?.data?.label === 'hud') {
         const kind = msg.data.cmd.type;
         if (kind === 'isVisible') value = state.visible;
-        if (kind === 'show' || kind === 'hide') {
-          state.visible = kind === 'show';
-          state.calls.push(kind);
-        }
+        if (kind === 'show' || kind === 'hide') state.calls.push('unexpected:' + kind);
+      }
+    } else if (m.cmd === 'set_hud_visibility') {
+      if (typeof m.visible !== 'boolean' || (label !== 'main' && m.visible)) {
+        state.calls.push('unexpected:visibility');
+        error = true;
+      } else {
+        state.visible = m.visible;
+        state.calls.push(m.visible ? 'show' : 'hide');
       }
     } else if (m.__tauriModule === 'Event') {
       if (msg.cmd === 'listen') {
@@ -119,8 +124,13 @@ def main():
             print('PASS',name,flush=True)
 
         try:
+            feedback = {
+                'zh': '捕获已暂停 · 请查看「设置 → 隐私」',
+                'en': 'Capture paused · Settings → Privacy',
+            }
             home('quiet')
             shortcut()
+            expect(page.get_by_role('status').filter(has_text=feedback['zh'])).to_be_visible()
             verify('paused shortcut respects automatic feedback off', [])
             page.keyboard.press('Control+Shift+r')
             page.wait_for_timeout(240)
@@ -129,8 +139,8 @@ def main():
             button.click()
             expect(button).to_have_attribute('aria-pressed','true')
             shortcut()
-            page.wait_for_function("""fixture.events.some(e=>e.event==='hud-update' &&
-              e.target==='hud' && e.data.status==='warning' && e.data.message==='捕获已暂停')""")
+            page.wait_for_function("""copy=>fixture.events.some(e=>e.event==='hud-update' &&
+              e.target==='hud' && e.data.status==='warning' && e.data.message===copy)""", arg=feedback['zh'])
             verify('messages addressed to the actual HUD window', ['show'])
             page.evaluate("fixture.visible=false;fixture.fire('hud-hidden',null,'hud')")
             expect(button).to_have_attribute('aria-pressed','false')
@@ -155,8 +165,16 @@ def main():
             page.wait_for_timeout(3300)
             verify('pinned HUD survives repeated results', ['show'])
 
+            home('lang=en&auto')
+            shortcut()
+            expect(page.get_by_role('status').filter(has_text=feedback['en'])).to_be_visible()
+            page.wait_for_function("""copy=>fixture.events.some(e=>e.event==='hud-update' &&
+              e.target==='hud' && e.data.status==='warning' && e.data.message===copy)""", arg=feedback['en'])
+            verify('English shortcut guidance reaches both surfaces', ['show'])
+
             page.set_viewport_size({'width':400,'height':210})
-            for language, copy, label in [('zh','捕获已暂停','注意'),('en','Capture paused','Warning')]:
+            for language, label in [('zh','注意'),('en','Warning')]:
+                copy = feedback[language]
                 page.goto(URL+'?window=hud&lang='+language,wait_until='domcontentloaded')
                 page.wait_for_function("fixture.handlers['hud-update']")
                 assert page.evaluate("fixture.handlers['hud-update'].source") == 'main', 'updates originate in main'
@@ -165,6 +183,8 @@ def main():
                 expect(page.get_by_text(label,exact=True)).to_be_visible()
                 button = page.get_by_role('button')
                 assert button.bounding_box()['width'] >= 28
+                assert page.get_by_role('status').evaluate('el=>el.scrollHeight<=el.clientHeight && el.getBoundingClientRect().bottom<=innerHeight')
+                assert page.get_by_text(label, exact=True).evaluate('el=>el.getBoundingClientRect().bottom<=innerHeight')
                 assert page.evaluate('document.body.scrollWidth<=innerWidth&&document.body.scrollHeight<=innerHeight')
                 page.screenshot(path=str(args.evidence/f'hud-{language}.png'),animations='disabled')
                 button.click()
@@ -172,7 +192,7 @@ def main():
                 verify(language+' HUD label, fit and close', ['hide'])
         finally:
             report = {'type':'Static production bundle, headless Edge, synthetic IPC and HTTP only',
-                      'checks':checks,'errors':errors,'unhandled':failures,'passed':len(checks)==9 and not failures and not errors}
+                      'checks':checks,'errors':errors,'unhandled':failures,'passed':len(checks)==10 and not failures and not errors}
             (args.evidence/'result.json').write_text(json.dumps(report,indent=2),encoding='utf8')
             context.close()
             browser.close()

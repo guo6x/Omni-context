@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T22:08:33.182Z",
+  "generatedAt": "2026-12-27T09:50:42.952Z",
   "files": {
     "package.json": "f00feadac9e444cb7d773647e9daacfcbf413d02bee19ecb192ee7347c58be71",
     "next.config.js": "36d83548dafb510e0b1934e337566ed9bc946613e1fa5699e3639389d5027f6a",
@@ -19,12 +19,12 @@
     "src-tauri/src/brain_server.rs": "d1a8c0ce7d9a3fcf858c999b0b8decaffb8fb7e232eb19c5bc6473d3563a32ea",
     "src-tauri/src/capture_policy.rs": "dec6fe77a3ae6e02bcc94727df2b678679b49ac3fdc8a9443dafaa233379d014",
     "src-tauri/src/clipboard.rs": "bc2789a007ef7c15a21d391743a4aecb81a3af93f50c59d44ebfa716635e0777",
-    "src-tauri/src/commands.rs": "a9f012821af235422ad9bdffb23d1cbd83faea97e93438c8fa67a28753e30439",
+    "src-tauri/src/commands.rs": "fb321f5fec17c1635db2a3cb6e8d3d9ba12efc13232603eac18e914c72b073c9",
     "src-tauri/src/hardware.rs": "26f70b6837f2f715657f89a16f9baf0baab2f8f84d5cb0f2f5a698ab4dce5239",
     "src-tauri/src/hardware_actions.rs": "736ff4f9ebfbd55b51bea89e149ad1f2888becf83c8c73fc546561e6fc3a4469",
     "src-tauri/src/import_recovery.rs": "6d6c98d6bc87fceb2cd403b9d1d9dc2594cf4467570d49784119d8e97d218301",
     "src-tauri/src/log_writer.rs": "c129e3ed97b142b92c3276c924e3b6520403d8f03fef606e068fe28f8c9aa95d",
-    "src-tauri/src/main.rs": "bef60cdbf5251ad93bed34bb61f9ea1a2fe83431784126164bcae84906001305",
+    "src-tauri/src/main.rs": "dca926c22a782e0cc4bdd04c8f2c8255f11dd47b1652117cea0141f82df47ad1",
     "src-tauri/src/mcp_helper.rs": "737eb4fb8b80cdf5935dd0705ca56748c358773553e5dfdf15ed1a1db02809a9",
     "src-tauri/src/screen_capture.rs": "2c13b3a9c0ab4303959a35c587705af7edfa800952c1e9bf1970c62e75407497",
     "src-tauri/src/startup_instance.rs": "67371c46bbe9753dc090205d6174ca14754057011dd200a0ed9237e1c4ee5053",

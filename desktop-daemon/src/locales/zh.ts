@@ -275,7 +275,7 @@ export default {
     hide: '隐藏 HUD',
     drag_hint: '拖动标题栏可移动窗口',
     capture_paused: '捕获已暂停',
-    capture_paused_hint: '请前往「设置 → 隐私」查看捕获状态',
+    capture_paused_hint: '请查看「设置 → 隐私」',
     capture_unconfirmed: '隐私设置尚未确认，已取消本次捕获',
     capture_blocked: '已跳过捕获，当前窗口在排除列表中',
   },

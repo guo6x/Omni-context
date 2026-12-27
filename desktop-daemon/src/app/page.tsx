@@ -103,11 +103,11 @@ function useFloatingHUD(auto: boolean, pinnedOnStart: boolean) {
       const shown = await hud.isVisible();
       if (mode.current !== next) return;
       if (next === 'hidden') {
-        if (shown) await hud.hide();
+        if (shown) await invoke('set_hud_visibility', { visible: false });
       } else if (!shown) {
         await publish();
         if (mode.current !== next) return;
-        await hud.show();
+        await invoke('set_hud_visibility', { visible: true });
       }
       if (mode.current === next) setVisible(next !== 'hidden');
     }).catch(() => {
@@ -627,17 +627,16 @@ function MainApp() {
 
     if (capturePolicySyncPending || capturePolicySyncError) {
       const message = t('hud.capture_unconfirmed');
-      toast.warning(message, t('hud.capture_paused_hint'));
+      toast.warning(`${message} · ${t('hud.capture_paused_hint')}`);
       return { ok: false, error: message };
     }
 
     if (settings.behavior.capturePaused) {
       const paused = t('hud.capture_paused');
-      notifyHud(hudRevision.current, 'warning', paused);
+      const feedback = `${paused} · ${t('hud.capture_paused_hint')}`;
+      notifyHud(hudRevision.current, 'warning', feedback);
       addLog(paused, "warning");
-      // 显示 toast 提醒用户抓屏已暂停，并提供打开设置的指引
-      const settingsHint = t('hud.capture_paused_hint');
-      toast.warning(paused, settingsHint);
+      toast.warning(feedback);
       return { ok: false, error: paused };
     }
 

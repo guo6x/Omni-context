@@ -59,8 +59,9 @@ export default function FloatingHUD() {
 
   const handleHide = useCallback(async () => {
     try {
-      const { appWindow, WebviewWindow } = await import("@tauri-apps/api/window");
-      await appWindow.hide();
+      const { WebviewWindow } = await import("@tauri-apps/api/window");
+      const { invoke } = await import("@tauri-apps/api/tauri");
+      await invoke('set_hud_visibility', { visible: false });
       await WebviewWindow.getByLabel('main')?.emit('hud-hidden');
     } catch { /* The native window may already have closed. */ }
   }, []);

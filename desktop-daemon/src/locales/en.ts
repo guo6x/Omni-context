@@ -275,7 +275,7 @@ export default {
     hide: 'Hide HUD',
     drag_hint: 'Drag the title bar to move',
     capture_paused: 'Capture paused',
-    capture_paused_hint: 'Check capture in Settings → Privacy',
+    capture_paused_hint: 'Settings → Privacy',
     capture_unconfirmed: 'Privacy settings are unconfirmed. Capture cancelled.',
     capture_blocked: 'Capture skipped. This window matches your exclusion list.',
   },

@@ -525,6 +525,61 @@ pub fn set_close_behavior(behavior: String) {
     }
 }
 
+fn hud_request_allowed(caller: &str, visible: bool, evaluation: bool) -> bool {
+    match caller {
+        "main" => !visible || !evaluation,
+        "hud" => !visible,
+        _ => false,
+    }
+}
+
+/// A shortcut result is a notification. It must not take keyboard focus from
+/// the program the user was working in, even on the second and later shows.
+#[tauri::command]
+pub fn set_hud_visibility(window: tauri::Window, visible: bool) -> Result<(), String> {
+    let evaluation = crate::low_resource_evaluation_enabled(
+        std::env::var("OMNI_EVALUATION_MODE").ok().as_deref(),
+    );
+    if !hud_request_allowed(window.label(), visible, evaluation) {
+        return Err("Unexpected HUD request".into());
+    }
+    let hud = window.get_window("hud").ok_or("HUD unavailable")?;
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SWP_SHOWWINDOW,
+        };
+
+        let handle = hud.hwnd().map_err(|e| e.to_string())?;
+        let change = if visible {
+            SWP_SHOWWINDOW
+        } else {
+            SWP_HIDEWINDOW
+        };
+        // SAFETY: only our live HUD can be targeted. Preserve position, size,
+        // topmost order and activation. Read visibility via IsWindowVisible.
+        unsafe {
+            SetWindowPos(
+                HWND(handle.0),
+                HWND::default(),
+                0,
+                0,
+                0,
+                0,
+                change | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            )
+        }
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let result = if visible { hud.show() } else { hud.hide() };
+        result.map_err(|e| e.to_string())
+    }
+}
+
 #[tauri::command]
 pub fn quit_app() {
     println!("[Omni-Context] 前端触发完全退出，正在清理 Brain Server...");
@@ -1258,6 +1313,20 @@ mod ipc_surface_tests {
     //! This is a structural source-level assertion over the real registry.
 
     const MAIN_SRC: &str = include_str!("main.rs");
+
+    #[test]
+    fn only_main_can_show_hud_and_never_during_evaluation() {
+        use super::hud_request_allowed;
+        assert!(hud_request_allowed("main", true, false));
+        assert!(!hud_request_allowed("main", true, true));
+        for evaluation in [false, true] {
+            assert!(hud_request_allowed("main", false, evaluation));
+            assert!(hud_request_allowed("hud", false, evaluation));
+            assert!(!hud_request_allowed("hud", true, evaluation));
+            assert!(!hud_request_allowed("other", true, evaluation));
+            assert!(!hud_request_allowed("other", false, evaluation));
+        }
+    }
 
     #[tokio::test]
     async fn command_line_revocation_requires_a_positive_brain_receipt() {
