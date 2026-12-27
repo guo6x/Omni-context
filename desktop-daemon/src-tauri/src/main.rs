@@ -267,11 +267,10 @@ async fn main() {
                             let _ = window.emit("open-settings", ());
                         }
                     }
-                    "pause_capture" => {
-                        if let Some(window) = app.get_window("main") {
-                            window.trigger("request-capture-pause", None);
-                        }
-                    }
+                    // The Tauri event bus can queue a trigger behind an unrelated
+                    // listener. Revoke on the menu callback itself, even when the
+                    // main window is missing or its renderer is unresponsive.
+                    "pause_capture" => capture_policy::request_pause(),
                     "quit" => {
                         println!("[Omni-Context] 正在通过托盘菜单退出应用，清理 Brain Server...");
                         APP_SHUTTING_DOWN.store(true, Ordering::SeqCst);
@@ -291,11 +290,7 @@ async fn main() {
             }
 
             let main_window = app.get_window("main").ok_or_else(|| anyhow::anyhow!("missing main window"))?;
-            capture_policy::bind_main_window(main_window.clone());
-            let pause_window = main_window.clone();
-            main_window.listen("request-capture-pause", move |_| {
-                capture_policy::request_pause(pause_window.clone());
-            });
+            capture_policy::bind_main_window(main_window);
 
             // Native approval authority is initialized before Brain and uses
             // durable app-data paths so replay protection survives a restart.

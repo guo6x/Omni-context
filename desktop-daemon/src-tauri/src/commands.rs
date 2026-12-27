@@ -1145,22 +1145,63 @@ pub fn mcp_open_config_folder(client_id: String) -> Result<(), String> {
     mcp_helper::open_config_folder(&client_id)
 }
 
+/// Pin the source of a capture request across the renderer round trip without
+/// reading any titles, process names, pixels or clipboard data before its reply.
+#[cfg(windows)]
+pub(crate) fn foreground_identity() -> Result<(isize, u32), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    if crate::low_resource_evaluation_enabled(std::env::var("OMNI_EVALUATION_MODE").ok().as_deref())
+    {
+        return Err("foreground inspection unavailable in evaluation mode".into());
+    }
+    // SAFETY: the handle is borrowed and Windows writes only to our local PID.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut pid = 0;
+        if hwnd.0 == 0
+            || GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0
+            || pid == 0
+            || GetForegroundWindow() != hwnd
+        {
+            return Err("unverifiable foreground".into());
+        }
+        Ok((hwnd.0, pid))
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn foreground_identity() -> Result<(isize, u32), String> {
+    Err("foreground inspection unavailable".into())
+}
+
 /// Read only for the native policy gate. Never expose window titles to the WebView.
 #[cfg(windows)]
-pub(crate) fn get_foreground_window_info() -> Result<crate::capture_policy::ForegroundWindow, String>
-{
+pub(crate) fn get_foreground_window_info(
+    origin: (isize, u32),
+) -> Result<crate::capture_policy::ForegroundWindow, String> {
     if crate::low_resource_evaluation_enabled(std::env::var("OMNI_EVALUATION_MODE").ok().as_deref())
     {
         // A controlled installation must never observe the host user's
         // windows, desktop pixels or clipboard, even with an active policy.
         return Err("foreground inspection unavailable in evaluation mode".into());
     }
-    inspect_window(|| unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() })
+    inspect_pinned_window(
+        || unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() },
+        Some(origin),
+    )
 }
 
 #[cfg(windows)]
 pub(crate) fn inspect_window(
     selected: impl Fn() -> windows::Win32::Foundation::HWND,
+) -> Result<crate::capture_policy::ForegroundWindow, String> {
+    inspect_pinned_window(selected, None)
+}
+
+#[cfg(windows)]
+pub(crate) fn inspect_pinned_window(
+    selected: impl Fn() -> windows::Win32::Foundation::HWND,
+    origin: Option<(isize, u32)>,
 ) -> Result<crate::capture_policy::ForegroundWindow, String> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
@@ -1181,6 +1222,9 @@ pub(crate) fn inspect_window(
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
             return Err("unknown foreground process".into());
+        }
+        if origin.is_some_and(|expected| expected != (hwnd.0, pid)) {
+            return Err("foreground changed before inspection".into());
         }
         let mut title = [0u16; 1024];
         let title_len = GetWindowTextW(hwnd, &mut title);
@@ -1222,8 +1266,9 @@ pub(crate) fn inspect_window(
 }
 
 #[cfg(not(windows))]
-pub(crate) fn get_foreground_window_info() -> Result<crate::capture_policy::ForegroundWindow, String>
-{
+pub(crate) fn get_foreground_window_info(
+    _origin: (isize, u32),
+) -> Result<crate::capture_policy::ForegroundWindow, String> {
     Err("foreground inspection unavailable".into())
 }
 
