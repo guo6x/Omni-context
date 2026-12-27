@@ -202,13 +202,15 @@ Full parameter schemas: see [docs/MCP-INTEGRATION.md](docs/MCP-INTEGRATION.md).
 
 ### Windows
 
-The Windows Alpha format is NSIS (`Omni-Context_<version>_x64-setup.exe`). No installer is
-currently approved for external trial; do not treat `Releases/latest` as an Alpha asset.
-Once a separate trial release is authorized, verify its exact SHA-256 and source commit
-before installation. Unsigned candidates may show a SmartScreen **Unknown publisher**
-warning; do not disable Defender or SmartScreen. See the
-[Windows Alpha installation and privacy guide](docs/alpha/INSTALL-WINDOWS.md) for data,
-backup and uninstall guidance.
+**If you use 0.1.1, do not use Restore from backup.** Cancelling the old prompt can
+replace your records. Keep your existing data and exports intact.
+
+The Windows private Alpha uses a separate, unsigned **Omni-Context-Alpha 0.1.2**
+NSIS package for first-time installations only. Do not use it to update an existing
+installation. Check the [current trial decision](docs/alpha/2026-12-27-trial.md) and
+the [exact package, checksum and privacy guide](docs/alpha/INSTALL-WINDOWS.md).
+There is no public Alpha download. If Windows blocks the installer, stop. Keep
+Defender and SmartScreen enabled.
 
 ### macOS / Linux
 
