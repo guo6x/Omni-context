@@ -177,6 +177,7 @@ function MainApp() {
   const [insightHighlights, setInsightHighlights] = useState<Array<{ id: string; title: string; content: string }>>([]);
   const [insightsHidden, setInsightsHidden] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const moreButtonRef = useRef<HTMLButtonElement>(null);
   const [entities, setEntities] = useState<Entity[]>([]);
   const [relationships, setRelationships] = useState<Relationship[]>([]);
   // 总览视图节点上限（后端 300）下，实际总数 / 已显示数，用于「显示 X / 共 Y」角标
@@ -587,6 +588,7 @@ function MainApp() {
         category: s.category,
         description: t(s.description),
         action: () => {
+          if (showShortcuts) return;
           switch (s.id) {
             case 'precipitate':
               handlePrecipitate();
@@ -613,7 +615,10 @@ function MainApp() {
       ctrl: false,
       shift: true,
       alt: false,
-      action: () => setShowShortcuts(prev => !prev),
+      action: () => {
+        if (!showShortcuts && activeElementForReturn()?.closest('[role="dialog"]')) return;
+        setShowShortcuts(prev => !prev);
+      },
       description: t('shortcuts.help_desc'),
       category: t('settings.category.view'),
     },
@@ -801,6 +806,7 @@ function MainApp() {
           </button>
           <div className="relative">
             <button
+              ref={moreButtonRef}
               onClick={() => setShowMoreMenu(!showMoreMenu)}
               className="p-2 text-gray-400 hover:text-white hover:bg-white/5 rounded-lg transition-colors"
               title={t('nav.more')}
@@ -843,7 +849,11 @@ function MainApp() {
                     {t('nav.library')}
                   </button>
                   <button
-                    onClick={() => { setShowShortcuts(!showShortcuts); setShowMoreMenu(false); }}
+                    onClick={() => {
+                      moreButtonRef.current?.focus();
+                      setShowMoreMenu(false);
+                      setShowShortcuts(true);
+                    }}
                     className="flex w-full items-center gap-2 px-3 py-2 text-sm text-gray-300 hover:text-white hover:bg-white/10 transition-colors"
                   >
                     <HelpCircle className="w-4 h-4" />
@@ -1109,7 +1119,7 @@ function MainApp() {
         </RetainedPanel>
 
         {showShortcuts && (
-          <ShortcutsHelp 
+          <ShortcutsHelp
             shortcuts={settings.keyboardShortcuts.map((s) => {
               const current = s.current.toLowerCase();
               return {
@@ -1118,11 +1128,11 @@ function MainApp() {
                 ctrl: current.includes('ctrl') || current.includes('cmd'),
                 shift: current.includes('shift'),
                 alt: current.includes('alt'),
-                category: t(`settings.category.${s.category.toLowerCase()}`),
+                global: GLOBAL_SHORTCUT_IDS.includes(s.id),
                 description: t(s.description),
               };
-            })} 
-            onClose={() => setShowShortcuts(false)} 
+            })}
+            onClose={() => setShowShortcuts(false)}
           />
         )}
 

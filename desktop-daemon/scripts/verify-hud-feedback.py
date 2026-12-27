@@ -18,7 +18,11 @@ INIT = """() => {
   localStorage.setItem('omnicontext_language', query.get('lang') || 'zh');
   localStorage.setItem('omni_onboarded','true');
   localStorage.setItem('omni_onboarded_v2','true');
-  localStorage.setItem('omnicontext-settings',JSON.stringify({behavior:{
+  const keyboardShortcuts = query.has('custom') ? [
+    {id:'precipitate',current:'ctrl+alt+f10'},
+    {id:'toggleHUD',current:'ctrl+alt+arrowleft'},
+  ] : undefined;
+  localStorage.setItem('omnicontext-settings',JSON.stringify({keyboardShortcuts,behavior:{
     capturePaused:true, defaultFloatingHUD:query.has('pinned'), autoHUD:query.has('auto')
   }}));
   const state = window.fixture = {events: [], handlers: {}, visible: false, calls: [], gen:0};
@@ -72,6 +76,7 @@ INIT = """() => {
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--evidence', required=True, type=Path)
+    ap.add_argument('--help-only', action='store_true', help='Check the keyboard shortcut guide in isolation')
     ap.add_argument('--browser-executable', type=Path,
                     default=Path(os.getenv('ProgramFiles(x86)', '')) / 'Microsoft/Edge/Application/msedge.exe')
     args = ap.parse_args()
@@ -123,7 +128,88 @@ def main():
             checks.append(name)
             print('PASS',name,flush=True)
 
+        def check_help():
+            for lang, button, title, menu, close in [
+                ('zh', '查看完整快捷键', '快捷键帮助', '帮助', '关闭'),
+                ('en', 'See all shortcuts', 'Shortcut Help', 'Help', 'Close'),
+            ]:
+                page.set_viewport_size({'width':1024,'height':640})
+                home('lang='+lang)
+                page.wait_for_load_state('networkidle')
+                trigger = page.get_by_role('button', name=button, exact=True)
+                trigger.click()
+                panel = page.get_by_role('dialog', name=title, exact=True)
+                dismiss = panel.get_by_role('button', name=close, exact=True)
+                expect(dismiss).to_be_focused()
+                keys = panel.locator('kbd')
+                expect(keys).to_have_text(['Ctrl+Shift+P','Ctrl+Shift+R','Ctrl+Shift+H','Ctrl+,','Ctrl+Shift+E'])
+                expect(panel.locator('section').first.locator('kbd')).to_have_text('Ctrl+Shift+P')
+                page.keyboard.press('Control+k')
+                expect(dismiss).to_be_focused()
+                page.keyboard.press('Control+Shift+h')
+                expect(dismiss).to_be_focused()
+                page.keyboard.press('Tab')
+                scroll = panel.get_by_role('region')
+                expect(scroll).to_be_focused()
+                for width,height in [(1024,640),(390,480),(320,300)]:
+                    page.set_viewport_size({'width':width,'height':height})
+                    page.keyboard.press('Home')
+                    page.wait_for_function("document.querySelector('[role=dialog] [role=region]').scrollTop===0")
+                    assert panel.evaluate("""p => {
+                        const b = p.getBoundingClientRect();
+                        const inside = el => el.scrollWidth <= el.clientWidth + 1;
+                        return b.left>=0 && b.top>=0 && b.right<=innerWidth && b.bottom<=innerHeight
+                          && p.scrollHeight<=p.clientHeight+1 && inside(p) && inside(p.querySelector('[role=region]'))
+                          && [...p.querySelectorAll('kbd')].every(k => inside(k) &&
+                            k.clientHeight < 2*parseFloat(getComputedStyle(k).lineHeight));
+                    }"""), (lang, width, height)
+                    page.screenshot(path=str(args.evidence/f'help-{lang}-{width}x{height}.png'),animations='disabled')
+                    page.keyboard.press('End')
+                    expect(keys.last).to_be_in_viewport(ratio=1)
+                    expect(dismiss).to_be_in_viewport(ratio=1)
+                    verify(f'{lang} help fits, scrolls and keeps the close button at {width}x{height}', [])
+                page.keyboard.press('Tab')
+                expect(dismiss).to_be_focused()
+                page.keyboard.press('Escape')
+                expect(panel).to_have_count(0)
+                expect(trigger).to_be_focused()
+                page.set_viewport_size({'width':1024,'height':640})
+                more = page.get_by_test_id('header-more-menu')
+                more.click()
+                page.get_by_role('button', name=menu, exact=True).click()
+                expect(dismiss).to_be_focused()
+                dismiss.click()
+                expect(more).to_be_focused()
+                page.keyboard.press('Shift+Slash')
+                expect(dismiss).to_be_focused()
+                page.keyboard.press('Shift+Slash')
+                expect(panel).to_have_count(0)
+                expect(more).to_be_focused()
+                verify(f'{lang} keyboard toggle, Escape and focus return from both entry points', [])
+            home('custom')
+            page.set_viewport_size({'width':320,'height':360})
+            trigger = page.get_by_role('button', name='查看完整快捷键', exact=True)
+            trigger.click()
+            panel = page.get_by_role('dialog', name='快捷键帮助')
+            expect(panel.locator('section').first.locator('kbd')).to_have_text('Ctrl+Alt+F10')
+            expect(panel.locator('section').last.locator('kbd').nth(1)).to_have_text('Ctrl+Alt+ARROWLEFT')
+            expect(panel.get_by_text('Ctrl+Shift+P', exact=True)).to_have_count(0)
+            assert panel.locator('kbd').evaluate_all("""keys => keys.every(k =>
+                k.getBoundingClientRect().right <= innerWidth && k.scrollWidth <= k.clientWidth)""")
+            page.mouse.click(3,3)
+            expect(panel).to_have_count(0)
+            expect(trigger).to_be_focused()
+            page.keyboard.press('Control+Alt+ArrowLeft')
+            page.wait_for_function("fixture.visible")
+            page.keyboard.press('Control+Alt+ArrowLeft')
+            page.wait_for_function("!fixture.visible")
+            verify('custom chords shown and restored after outside dismissal', ['show','hide'])
+
+        expected = 9 if args.help_only else 10
         try:
+            if args.help_only:
+                check_help()
+                return
             feedback = {
                 'zh': '捕获已暂停 · 请查看「设置 → 隐私」',
                 'en': 'Capture paused · Settings → Privacy',
@@ -192,7 +278,7 @@ def main():
                 verify(language+' HUD label, fit and close', ['hide'])
         finally:
             report = {'type':'Static production bundle, headless Edge, synthetic IPC and HTTP only',
-                      'checks':checks,'errors':errors,'unhandled':failures,'passed':len(checks)==10 and not failures and not errors}
+                      'checks':checks,'errors':errors,'unhandled':failures,'passed':len(checks)==expected and not failures and not errors}
             (args.evidence/'result.json').write_text(json.dumps(report,indent=2),encoding='utf8')
             context.close()
             browser.close()
