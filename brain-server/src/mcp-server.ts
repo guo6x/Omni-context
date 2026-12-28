@@ -144,6 +144,7 @@ class OmniContextServer {
   async start(): Promise<void> {
     await this.db.ready();
     await this.db.runMigrations();
+    await this.db.initializeEmptyEmbeddingIndexes(this.embeddingService);
     this.decayScheduler.start();
 
     const transport = new StdioServerTransport();

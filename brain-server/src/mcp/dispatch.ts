@@ -2102,7 +2102,7 @@ ${gaConnBlock}`;
                 MCP_EMBEDDING_TIMEOUT_MS,
                 'embedding timeout',
               );
-              embedding = embResult.embedding;
+              if (embResult.model !== 'fallback-hash') embedding = embResult.embedding;
             } catch {
               // ignore embedding failure
             }

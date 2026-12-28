@@ -709,7 +709,7 @@ async function runIngestPipeline(
   let archivalEmbedding: number[] | undefined;
   try {
     const embRes = await ctx.embeddingService.embed(cleanedText);
-    archivalEmbedding = embRes.embedding;
+    if (embRes.model !== 'fallback-hash') archivalEmbedding = embRes.embedding;
   } catch (err) {
     console.warn('[Ingest] archival embedding failed:', err);
   }

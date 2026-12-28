@@ -102,7 +102,7 @@ describe('embedding v3 migration — fixture flow', () => {
       embedPassage: async (text: string) => {
         calls++;
         if (calls > 2) throw new Error('SIMULATED_INTERRUPT');
-        return { embedding: new Array(1024).fill(0), dimensions: 1024, model: E5_LARGE_USAGE_PROFILE.modelId };
+        return makeFixtureService(E5_LARGE_USAGE_PROFILE).embedPassage(text);
       },
     };
     await expect(db.rebuildAllEmbeddings(throwingLarge as any)).rejects.toThrow('SIMULATED_INTERRUPT');

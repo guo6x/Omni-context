@@ -1,7 +1,7 @@
 "use client";
 
 import { X, Check, RotateCcw, Palette, Keyboard, Sliders, Globe, Database as DatabaseIcon, Activity, CheckCircle, AlertTriangle, XCircle, RefreshCw, Share2, Search, Lightbulb, Camera, GitBranch, ChevronDown, ChevronRight, Shield, Info, ExternalLink, Copy, Plug, Eye, EyeOff } from 'lucide-react';
-import { useRef, useState, useEffect, useMemo, createElement } from 'react';
+import { useRef, useState, useEffect, useMemo, useCallback, createElement } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { KeyboardShortcut, AppSettings, useCapturePolicySyncStatus } from '@/hooks/useSettings';
 import { LLM_PRESETS, LlmPreset, LLM_API_KEY_URLS } from '@/lib/llm-presets';
@@ -20,6 +20,7 @@ import { OMNI_SKILL_CONTENT, OMNI_SKILL_FILENAME } from '@/lib/omni-skill';
 
 import ModalDialog from './ModalDialog';
 import BackupRestore from './BackupRestore';
+import EmbeddingIndexStatus from './EmbeddingIndexStatus';
 import desktopPackage from '../../package.json';
 
 async function autostartIsEnabled(): Promise<boolean | undefined> {
@@ -302,21 +303,25 @@ export default function SettingsPanel({
     }
   };
 
-  const fetchDiagnostics = async () => {
-    setDiagnosticsLoading(true);
+  const diagnosticRequest = useRef(0);
+  const fetchDiagnostics = useCallback(async (quiet = false) => {
+    const request = ++diagnosticRequest.current;
+    if (!quiet) setDiagnosticsLoading(true);
     setDiagnosticsError(null);
     try {
       const res = await apiFetch('/api/status');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      setDiagnosticsData(data);
-    } catch (err) {
+      if (diagnosticRequest.current === request) setDiagnosticsData(data);
+    } catch {
+      if (diagnosticRequest.current !== request) return;
       setDiagnosticsError(t('settings.diagnostics_backend_offline'));
       setDiagnosticsData(null);
     } finally {
-      setDiagnosticsLoading(false);
+      if (diagnosticRequest.current === request) setDiagnosticsLoading(false);
     }
-  };
+  }, [t]);
+  const refreshIndex = useCallback(() => fetchDiagnostics(true), [fetchDiagnostics]);
 
   const handleEmbeddingReload = async () => {
     setEmbeddingReloading(true);
@@ -1579,7 +1584,7 @@ export default function SettingsPanel({
 
             {activeTab === 'diagnostics' && (
               <div className="space-y-6">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h3 className="text-lg font-semibold text-white">{t('settings.diagnostics')}</h3>
                     <p className="text-xs text-gray-400 mt-1">{t('settings.diagnostics_desc')}</p>
@@ -1600,7 +1605,7 @@ export default function SettingsPanel({
                       {t('settings.open_logs_dir')}
                     </button>
                     <button
-                      onClick={fetchDiagnostics}
+                      onClick={() => fetchDiagnostics()}
                       disabled={diagnosticsLoading}
                       className="flex items-center gap-2 px-3 py-1.5 text-sm bg-white/5 border border-white/10 hover:bg-white/10 hover:border-cyan-700 hover:text-cyan-400 text-gray-300 rounded-lg transition-colors disabled:opacity-50"
                     >
@@ -1641,7 +1646,7 @@ export default function SettingsPanel({
                         {diagnosticsData.ok ? (
                           <CheckCircle className="w-6 h-6 animate-pulse" />
                         ) : (
-                          <AlertTriangle className="w-6 h-6 animate-bounce" />
+                          <AlertTriangle className="w-6 h-6 shrink-0" />
                         )}
                         <div>
                           <div className="font-semibold text-sm">
@@ -1652,71 +1657,73 @@ export default function SettingsPanel({
                           </div>
                         </div>
                       </div>
-                      <span className={`px-2 py-0.5 rounded text-xs font-mono border ${
-                        diagnosticsData.ok
-                          ? 'bg-emerald-950/40 border-emerald-800 text-emerald-400'
-                          : 'bg-amber-950/40 border-amber-800 text-amber-400'
-                      }`}>
-                        {diagnosticsData.ok ? 'HEALTHY' : 'DEGRADED'}
-                      </span>
                     </div>
 
                     {/* 各组件状态卡片 */}
                     <div className="grid grid-cols-1 gap-3">
                       {/* Embedding */}
-                      <div className="p-4 bg-black/20 rounded-lg border border-white/5 flex items-center justify-between">
-                        <div className="flex items-start gap-3">
-                          <DatabaseIcon className="w-5 h-5 text-cyan-400 mt-0.5" />
-                          <div>
-                            <div className="text-white text-sm font-medium">{t('settings.diagnostics_embedding_label')}</div>
-                            <div className="text-xs text-gray-400 mt-1">
-                              {diagnosticsData.embedding.mode === 'api' ? (
-                                <>{t('settings.diagnostics_embedding_remote_api')} (<span className="font-mono text-cyan-400">{diagnosticsData.embedding.apiUrl || '—'}</span>)</>
-                              ) : diagnosticsData.embedding.status === 'local' ? (
-                                <>{t('settings.diagnostics_embedding_local_model')} <span className="font-mono text-cyan-400">{diagnosticsData.embedding.model}</span> {t('settings.diagnostics_status_ready')}</>
-                              ) : diagnosticsData.embedding.status === 'hash-fallback' ? (
-                                <>{t('settings.diagnostics_label_mode')}<span className="font-mono text-red-400">hash-fallback</span> · {t('settings.diagnostics_label_model')}<span className="font-mono text-gray-300">{diagnosticsData.embedding.model}</span></>
-                              ) : (
-                                <>{t('settings.diagnostics_label_mode')}<span className="font-mono text-cyan-400">{diagnosticsData.embedding.status}</span> · {t('settings.diagnostics_label_model')}<span className="font-mono text-gray-300">{diagnosticsData.embedding.model}</span></>
+                      <div className="p-4 min-w-0 bg-black/20 rounded-lg border border-white/5">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="flex min-w-0 items-start gap-3">
+                            <DatabaseIcon className="w-5 h-5 shrink-0 text-cyan-400 mt-0.5" />
+                            <div className="min-w-0 [overflow-wrap:anywhere]">
+                              <div className="text-white text-sm font-medium">{t('settings.diagnostics_embedding_label')}</div>
+                              <div className="text-xs text-gray-400 mt-1">
+                                {diagnosticsData.embedding.mode === 'api' ? (
+                                  <>{t('settings.diagnostics_embedding_remote_api')} (<span className="font-mono text-cyan-400">{diagnosticsData.embedding.apiUrl || '—'}</span>)</>
+                                ) : diagnosticsData.embedding.status === 'local' ? (
+                                  <>{t('settings.diagnostics_embedding_local_model')} <span className="font-mono text-cyan-400">{diagnosticsData.embedding.model}</span></>
+                                ) : diagnosticsData.embedding.status === 'hash-fallback' ? (
+                                  <>{t('settings.diagnostics_label_mode')}<span className="font-mono text-red-400">hash-fallback</span> · {t('settings.diagnostics_label_model')}<span className="font-mono text-gray-300">{diagnosticsData.embedding.model}</span></>
+                                ) : (
+                                  <>{t('settings.diagnostics_label_mode')}<span className="font-mono text-cyan-400">{diagnosticsData.embedding.status}</span> · {t('settings.diagnostics_label_model')}<span className="font-mono text-gray-300">{diagnosticsData.embedding.model}</span></>
+                                )}
+                              </div>
+                              {diagnosticsData.embedding.status === 'hash-fallback' && (
+                                <div className="mt-2 text-xs text-red-400/90 bg-red-950/30 border border-red-900/40 p-2 rounded leading-relaxed">
+                                  <span className="font-semibold">{t('settings.diagnostics_embedding_hash_warn')}</span>
+                                </div>
                               )}
                             </div>
-                            {diagnosticsData.embedding.status === 'hash-fallback' && (
-                              <div className="mt-2 text-xs text-red-400/90 bg-red-950/30 border border-red-900/40 p-2 rounded leading-relaxed">
-                                <span className="font-semibold">{t('settings.diagnostics_embedding_hash_warn')}</span>
-                              </div>
+                          </div>
+                          <div className="flex flex-col items-end gap-2 flex-shrink-0">
+                            <div className="flex items-center gap-1.5">
+                              {diagnosticsData.embedding.status === 'hash-fallback' ? (
+                                <>
+                                  <XCircle className="w-4 h-4 text-red-500" />
+                                  <span className="text-xs text-red-500 font-medium">{t('settings.diagnostics_status_hash_fallback')}</span>
+                                </>
+                              ) : diagnosticsData.embedding.status === 'pending' ? (
+                                <>
+                                  <div className="w-2 h-2 rounded-full bg-amber-500 animate-ping" />
+                                  <span className="text-xs text-amber-500 font-medium">{t('settings.diagnostics_status_initializing')}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <div className="w-2 h-2 rounded-full bg-emerald-500" />
+                                  <span className="text-xs text-emerald-500 font-medium">{t('settings.index_model_ready')}</span>
+                                </>
+                              )}
+                            </div>
+                            {(diagnosticsData.embedding.status === 'hash-fallback' || diagnosticsData.embedding.status === 'pending') && (
+                              <button
+                                onClick={handleEmbeddingReload}
+                                disabled={embeddingReloading}
+                                className="flex items-center gap-1 px-2 py-1 text-xs bg-cyan-600/80 hover:bg-cyan-500 text-white rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                              >
+                                <RefreshCw className={`w-3 h-3 ${embeddingReloading ? 'animate-spin' : ''}`} />
+                                {embeddingReloading ? t('settings.embedding_reloading') : t('settings.embedding_reload')}
+                              </button>
                             )}
                           </div>
                         </div>
-                        <div className="flex flex-col items-end gap-2 flex-shrink-0">
-                          <div className="flex items-center gap-1.5">
-                            {diagnosticsData.embedding.status === 'hash-fallback' ? (
-                              <>
-                                <XCircle className="w-4 h-4 text-red-500" />
-                                <span className="text-xs text-red-500 font-medium">{t('settings.diagnostics_status_hash_fallback')}</span>
-                              </>
-                            ) : diagnosticsData.embedding.status === 'pending' ? (
-                              <>
-                                <div className="w-2 h-2 rounded-full bg-amber-500 animate-ping" />
-                                <span className="text-xs text-amber-500 font-medium">{t('settings.diagnostics_status_initializing')}</span>
-                              </>
-                            ) : (
-                              <>
-                                <div className="w-2 h-2 rounded-full bg-emerald-500" />
-                                <span className="text-xs text-emerald-500 font-medium">{t('settings.diagnostics_status_ready')}</span>
-                              </>
-                            )}
-                          </div>
-                          {(diagnosticsData.embedding.status === 'hash-fallback' || diagnosticsData.embedding.status === 'pending') && (
-                            <button
-                              onClick={handleEmbeddingReload}
-                              disabled={embeddingReloading}
-                              className="flex items-center gap-1 px-2 py-1 text-xs bg-cyan-600/80 hover:bg-cyan-500 text-white rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                            >
-                              <RefreshCw className={`w-3 h-3 ${embeddingReloading ? 'animate-spin' : ''}`} />
-                              {embeddingReloading ? t('settings.embedding_reloading') : t('settings.embedding_reload')}
-                            </button>
-                          )}
-                        </div>
+                        {diagnosticsData.embedding.index && (
+                          <EmbeddingIndexStatus
+                            index={diagnosticsData.embedding.index}
+                            modelReady={diagnosticsData.embedding.status === 'local' && diagnosticsData.embedding.modelSha256Verified === true}
+                            refresh={refreshIndex}
+                          />
+                        )}
                       </div>
 
                       {/* LLM */}

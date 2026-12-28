@@ -154,13 +154,25 @@ export const handleAdminRoutes = [
     method: 'POST' as const,
     path: '/api/admin/embedding/rebuild',
     handler: async (req: http.IncomingMessage, res: http.ServerResponse, ctx: RequestContext) => {
-      const body = await parseBody<{ confirm?: boolean }>(req);
+      const body = await parseBody<{ confirm?: boolean; localOnly?: boolean }>(req);
       if (body.confirm !== true) return sendError(res, 400, 'confirm=true is required for explicit rebuild');
+      if (body.localOnly && (!ctx.db.usesDesktopProfile(ctx.embeddingService) || process.env.OMNI_EVALUATION_MODE === '1')) {
+        return sendError(res, 409, 'EMBEDDING_LOCAL_PROFILE_REQUIRED');
+      }
       try {
         const counts = await ctx.db.rebuildAllEmbeddings(ctx.embeddingService);
-        sendResponse(res, 200, { counts, integrity: await ctx.db.scanEmbeddingIntegrity() });
+        // A separate diagnostic read after a successful commit must not turn it into a failed rebuild.
+        const integrity = await ctx.db.scanEmbeddingIntegrity().catch(() => null);
+        sendResponse(res, 200, { counts, integrity });
       } catch (error) {
-        sendError(res, 500, error instanceof Error ? error.message : String(error));
+        const message = error instanceof Error ? error.message : '';
+        if (message === 'EMBEDDING_REBUILD_IN_PROGRESS' || message === 'EMBEDDING_SOURCE_CHANGED') {
+          return sendError(res, 409, message);
+        }
+        if (message.startsWith('EMBEDDING_LOCAL_MODEL_UNAVAILABLE') || message.startsWith('EMBEDDING_PREFLIGHT_FAILED')) {
+          return sendError(res, 503, 'EMBEDDING_LOCAL_MODEL_UNAVAILABLE');
+        }
+        sendError(res, 500, 'EMBEDDING_REBUILD_FAILED');
       }
     },
   },
@@ -178,7 +190,8 @@ export const handleAdminRoutes = [
       const profile = ctx.embeddingService.getUsageProfile();
       const manifests = await ctx.db.getEmbeddingIndexManifests();
       const integrity = await ctx.db.scanEmbeddingIntegrity();
-      const indexHealthy = manifests.length === 2 && manifests.every((manifest) =>
+      const index = await ctx.db.embeddingIndexStatus(ctx.embeddingService);
+      const indexHealthy = index.state === 'ready' && manifests.length === 2 && manifests.every((manifest) =>
         manifest.status === 'active'
         && manifest.model_id === profile.modelId
         && manifest.model_revision === profile.modelRevision
@@ -206,6 +219,7 @@ export const handleAdminRoutes = [
         actualDimension: info.actualDimension,
         usageProfile: profile,
         indexManifests: manifests,
+        index,
         integrity,
         indexHealthy,
         modelSha256Verified: info.modelSha256Verified,
@@ -737,7 +751,7 @@ export const handleAdminRoutes = [
         let embedding: number[] | undefined;
         try {
           const embRes = await ctx.embeddingService.embed(arch.content);
-          embedding = embRes.embedding;
+          if (embRes.model !== 'fallback-hash') embedding = embRes.embedding;
         } catch (e) {
           console.warn(`[seed-demo] Generating embedding failed for archival memory:`, e);
         }

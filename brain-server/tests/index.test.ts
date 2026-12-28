@@ -186,8 +186,8 @@ describe('Database', () => {
 
   describe('Vector Search', () => {
     it('should perform vector search', async () => {
-      // sqlite-vec 的 vec0 虚拟表声明为 FLOAT[384]，向量维度必须匹配 schema
-      const embedding = Array.from({ length: 384 }, (_, i) => (i % 7) * 0.01);
+      // Fresh databases use the desktop E5-large dimension.
+      const embedding = Array.from({ length: 1024 }, (_, i) => (i % 7) * 0.01);
 
       await db.addEntity({
         name: 'VectorEntity',
@@ -684,7 +684,7 @@ describe('toCompactEntity', () => {
       tags: ['tag1'],
       created_at: '2026-05-21T00:00:00Z',
       access_count: 5,
-      embedding: Array.from({ length: 384 }, () => 0.1),
+      embedding: Array.from({ length: 1024 }, () => 0.1),
       metadata: { isCore: true, detail: 'some metadata' },
       description: 'Simple description',
       similarity: 0.95,
@@ -957,13 +957,13 @@ describe('Type-gated Similarity Deduplication', () => {
   it('should deduplicate an aggressive tool type above its type-specific threshold', async () => {
     const mockEmbeddingService = {
       embed: async (text: string) => {
-        let vec = Array.from({ length: 384 }, () => 0.0);
+        let vec = Array.from({ length: 1024 }, () => 0.0);
         const lower = text.toLowerCase();
         if (lower.includes('omni')) {
           // High similarity vectors
-          vec = Array.from({ length: 384 }, (_, i) => (i === 0 ? 0.99 : 0.01));
+          vec = Array.from({ length: 1024 }, (_, i) => (i === 0 ? 0.99 : 0.01));
         } else {
-          vec = Array.from({ length: 384 }, (_, i) => (i === 1 ? 0.99 : 0.01));
+          vec = Array.from({ length: 1024 }, (_, i) => (i === 1 ? 0.99 : 0.01));
         }
         return { embedding: vec };
       }

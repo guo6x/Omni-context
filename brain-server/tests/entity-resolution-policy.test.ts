@@ -6,7 +6,7 @@ import initDatabase from '../src/db/sqlite.js';
 import { resolveEntities } from '../src/graphrag/entity-resolver.js';
 import { Entity, EntityType } from '../src/shared-types.js';
 
-const unitVector384 = () => Array.from({ length: 384 }, (_, index) => index === 0 ? 1 : 0);
+const unitVector = () => Array.from({ length: 1024 }, (_, index) => index === 0 ? 1 : 0);
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -454,11 +454,11 @@ describe('type-specific entity resolution policy', () => {
   it('reports and notifies semantic-review entities persisted inside resolution', async () => {
     const db = initDatabase({ dbPath: ':memory:' });
     await db.runMigrations();
-    await db.addEntity({ id: 'existing', name: 'Existing Concept', type: 'concept', embedding: unitVector384() });
+    await db.addEntity({ id: 'existing', name: 'Existing Concept', type: 'concept', embedding: unitVector() });
     const persisted: Entity[] = [];
     try {
       const result = await resolveEntities(
-        [entity('new', 'Related Concept', 'concept', { embedding: unitVector384() })], [], db, undefined,
+        [entity('new', 'Related Concept', 'concept', { embedding: unitVector() })], [], db, undefined,
         { onEntityPersisted: (saved) => { persisted.push(saved); } },
       );
 
@@ -526,12 +526,12 @@ describe('type-specific entity resolution policy', () => {
       id: 'tool-existing',
       name: 'Postgres',
       type: 'tool',
-      embedding: unitVector384(),
+      embedding: unitVector(),
       metadata: { provenance: { source: 'official-docs', document_id: 'old-doc' } },
     });
     const result = await resolveEntities([
       entity('tool-new', 'PostgreSQL DB', 'tool', {
-        embedding: unitVector384(),
+        embedding: unitVector(),
         metadata: { provenance: { source: 'captured-page', document_id: 'new-doc' } },
       }),
     ], [], db);
@@ -563,7 +563,7 @@ describe('type-specific entity resolution policy', () => {
         peak = Math.max(peak, active);
         await new Promise((resolve) => setTimeout(resolve, 5));
         active--;
-        return { embedding: unitVector384() };
+        return { embedding: unitVector() };
       },
     };
     const inputs = Array.from({ length: 12 }, (_, index) => entity(`concept-${index}`, `Concept ${index}`, 'concept'));

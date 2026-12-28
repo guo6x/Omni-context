@@ -141,6 +141,7 @@ async function main() {
   });
   await maybeCreateD1b2ControlledFixture(authorizationRuntime);
   const embeddingService = createDefaultEmbeddingService();
+  await db.initializeEmptyEmbeddingIndexes(embeddingService);
   const server = createServer(
     db,
     agentLoop,

@@ -843,12 +843,22 @@ export async function revertMerge(db: Database, mergeId: string): Promise<void> 
       if (snapshot.fts_entities.length > 0) throw new Error('FTS index unavailable during reversible merge restore');
     }
 
+    let needsLocalVector = false;
     try {
+      const manifest = await db.getEmbeddingIndexManifest('vec_entities');
       await db.run('DELETE FROM vec_entities WHERE entity_id = ?', [audit.alias_id]);
+      needsLocalVector = !!manifest && snapshot.vec_entities.length === 0;
       for (const row of snapshot.vec_entities) {
+        const vector = Buffer.from(row.embedding_base64, 'base64');
+        if (manifest && vector.length !== manifest.dimension * Float32Array.BYTES_PER_ELEMENT) {
+          // The merge may predate a 384 -> 1024 upgrade. Preserve the audit
+          // snapshot, but never insert its bytes into the new index.
+          needsLocalVector = true;
+          continue;
+        }
         await db.run(
           'INSERT INTO vec_entities (entity_id, embedding) VALUES (?, ?)',
-          [row.entity_id, Buffer.from(row.embedding_base64, 'base64')],
+          [row.entity_id, vector],
         );
       }
     } catch {
@@ -864,6 +874,8 @@ export async function revertMerge(db: Database, mergeId: string): Promise<void> 
       'UPDATE entities SET metadata = ?, updated_at = ? WHERE id = ?',
       [snapshot.canonical_entity.metadata, snapshot.canonical_entity.updated_at, audit.canonical_id]
     );
+
+    if (needsLocalVector) await db.refreshRevertedAlias(audit.alias_id);
 
     // Transactional consistency scan: every journaled endpoint must match the
     // exact pre-merge row before the lifecycle is marked reverted.

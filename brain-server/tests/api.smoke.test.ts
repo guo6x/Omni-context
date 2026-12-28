@@ -335,6 +335,48 @@ describe('API smoke: hybrid assertion retrieval', () => {
     expect(denied.status).toBe(400);
   });
 
+  it('restricts the desktop action to the pinned local profile, never reaching a remote provider', async () => {
+    const remote = vi.fn();
+    const fallback = { ...testEmbeddingService, getConfiguredMode: () => 'api', getStatus: () => 'pending',
+      embedQuery: remote, embedPassage: remote };
+    const other = createServer(db, undefined, fallback as any, new MemoryDecayScheduler(db, { autoStart: false }));
+    try {
+      await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', resolve));
+      const origin = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
+      const headers = { Authorization: `Bearer ${process.env.LOCAL_API_TOKEN}`, 'Content-Type': 'application/json' };
+      const status = await fetch(origin + '/api/status', { headers });
+      expect((await status.json()).embedding.index.localRebuild).toBe(false);
+      const result = await fetch(origin + '/api/admin/embedding/rebuild', {
+        method: 'POST', headers, body: JSON.stringify({ confirm: true, localOnly: true }),
+      });
+      expect(result.status).toBe(409);
+      expect(remote).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve) => other.close(() => resolve()));
+      db.attachEmbeddingService(testEmbeddingService as any);
+    }
+  });
+
+  it('reports a pending rebuild until an authenticated local-only rebuild is explicitly confirmed', async () => {
+    const local = Object.assign(testEmbeddingService, { getConfiguredMode: () => 'local' });
+    try {
+      await db.setMeta('embedding_rebuild_required', 'true');
+      const before = await request('GET', '/api/status');
+      expect(before.body.embedding.index).toMatchObject({ state: 'needs_rebuild', localRebuild: true });
+      const denied = await request('POST', '/api/admin/embedding/rebuild', { localOnly: true });
+      expect(denied.status).toBe(400);
+      expect(await db.getMeta('embedding_rebuild_required')).toBe('true');
+      const saved = await request('POST', '/api/admin/embedding/rebuild', { localOnly: true, confirm: true });
+      expect(saved.status).toBe(200);
+      const status = await request('GET', '/api/status');
+      expect(status.body.embedding.index).toMatchObject({
+        state: 'ready', dimensions: { entities: 1024, assertions: 1024, target: 1024 },
+      });
+    } finally {
+      Reflect.deleteProperty(local, 'getConfiguredMode');
+    }
+  });
+
   it('runs a real embedding preflight before reporting healthy', async () => {
     // Earlier smoke cases intentionally mutate and merge rows. Health is only
     // expected after the explicit, atomic rebuild used by evaluation runs.

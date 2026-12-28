@@ -212,6 +212,15 @@ the [exact package, checksum and privacy guide](docs/alpha/INSTALL-WINDOWS.md).
 There is no public Alpha download. If Windows blocks the installer, stop. Keep
 Defender and SmartScreen enabled.
 
+**Search indexes in builds from this branch.** New desktop databases use the
+bundled multilingual model with 1024 dimensions for both entities and relationships.
+Back up existing data before upgrading. If Settings → Diagnostics → Semantic search
+flags an old or incomplete index, choose **Rebuild on this computer** and confirm.
+This uses only the local model and preserves source records and preferences.
+Leave Omni running and pause edits and imports while it verifies the replacement.
+If interrupted, return to Diagnostics and choose **Resume rebuild**. Reload the
+bundled model first if it is unavailable. Older installers do not update automatically.
+
 ### macOS / Linux
 
 Build scripts are ready. Community contributors with hardware: pull requests welcome.
