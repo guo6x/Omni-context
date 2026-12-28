@@ -37,10 +37,10 @@ try {
   // Tauri 的 resources glob `brain-server/**/*` 是相对 src-tauri/ 解析的，
   // 必须把 brain-server 落到 src-tauri/brain-server/，否则 Tauri 根本不会打包它。
   const brainServerInTauri = path.join(ROOT_DIR, 'desktop-daemon', 'src-tauri', 'brain-server');
-  // 保留 models/（tessdata + Xenova embedding 模型，28MB 左右），避免每次重打都得重新下载
+  // 正式打包会从校验过的源目录重新准备 E5 和中英文 OCR。
   if (fs.existsSync(brainServerInTauri)) {
     for (const name of fs.readdirSync(brainServerInTauri)) {
-      if (name === 'models') continue;
+      if (name === 'models' || name === 'README.md') continue;
       fs.rmSync(path.join(brainServerInTauri, name), { recursive: true, force: true });
     }
   }
@@ -112,7 +112,7 @@ try {
   fs.rmSync(releaseBrainServer, { recursive: true, force: true });
   fs.rmSync(releaseBundle, { recursive: true, force: true });
   
-  execSync('npm run tauri:build -- --bundles nsis', { cwd: path.join(ROOT_DIR, 'desktop-daemon'), stdio: 'inherit' });
+  execSync('npm run tauri:build', { cwd: path.join(ROOT_DIR, 'desktop-daemon'), stdio: 'inherit' });
   
   const tauriBundle = path.join(CARGO_TARGET_DIR, 'release', 'bundle');
   validateBrainServerBundle(releaseBrainServer, 'target/release/brain-server');

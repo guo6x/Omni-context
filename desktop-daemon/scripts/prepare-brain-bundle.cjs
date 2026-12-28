@@ -1,9 +1,10 @@
 // Tauri's resource glob copies existing files; it does not compile the Brain.
-// Always compile fresh output, then replace only this checkout's generated dist.
+// Compile fresh output and stage only the verified default offline models.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
+const { modelSource, stageModels, stageNotices, verifyModels } = require('./offline-models.cjs');
 
 const REQUIRED_OUTPUTS = ['api-server.js', 'mcp-server.js', 'mcp-proxy.js'];
 const SQLITE_BINDING = 'node_modules/sqlite3/build/Release/node_sqlite3.node';
@@ -87,7 +88,7 @@ function worktreeClean(root) {
   return !result.stdout.trim();
 }
 
-function prepareBundle(root, { compile, validateRuntime, metadata } = {}) {
+function prepareBundle(root, { compile, validateRuntime, metadata, modelFiles, modelSource: source } = {}) {
   root = fs.realpathSync(root);
   const brainRoot = path.join(root, 'brain-server');
   const staging = path.join(root, 'desktop-daemon', 'src-tauri', 'brain-server');
@@ -100,6 +101,10 @@ function prepareBundle(root, { compile, validateRuntime, metadata } = {}) {
   assertInside(staging, manifestPath);
   fs.rmSync(manifestPath, { force: true });
   assertProductionDependencies(brainRoot, staging);
+  const models = path.join(staging, 'models');
+  assertInside(staging, models);
+  stageModels(source || modelSource(root), models, modelFiles);
+  stageNotices(staging);
   const sourceHashesNow = () => hashFiles(brainRoot, [
     'package.json', 'package-lock.json', 'tsconfig.json',
     ...filesIn(path.join(brainRoot, 'src')).map((f) => `src/${f}`),
@@ -145,6 +150,7 @@ function prepareBundle(root, { compile, validateRuntime, metadata } = {}) {
       node_version: process.version,
       node_sha256: sha256(runtime),
       sqlite_binding_sha256: sha256(path.join(staging, SQLITE_BINDING)),
+      models_sha256: verifyModels(models, modelFiles),
       source_sha256: sourceHashes,
       dist_sha256: outputHashes,
     };

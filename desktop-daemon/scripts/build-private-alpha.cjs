@@ -6,6 +6,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { assertInside, prepareBundle } = require('./prepare-brain-bundle.cjs');
+const { verifyModels } = require('./offline-models.cjs');
 
 const desktop = path.resolve(__dirname, '..');
 const root = path.dirname(desktop);
@@ -74,6 +75,7 @@ function main() {
   run(['node_modules/@tauri-apps/cli/tauri.js', 'build', '-c', 'src-tauri/tauri.acceptance.conf.json', '--bundles', 'nsis']);
   run(['scripts/verify-controlled-files.mjs']);
   const release = path.join(target, 'release');
+  verifyModels(path.join(release, 'brain-server/models'));
   checkExecutable(fs.readFileSync(path.join(release, name + '.exe')), env);
   const installer = path.join(release, 'bundle/nsis', name + '_' + config.package.version + '_x64-setup.exe');
   if (fs.statSync(installer).mtimeMs <= Date.parse(manifest.built_at_utc)) throw new Error('Stale package');

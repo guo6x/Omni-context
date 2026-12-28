@@ -1,31 +1,11 @@
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
+const { modelSource, stageModels, stageNotices, verifyModels } = require('../desktop-daemon/scripts/offline-models.cjs');
 const { execSync } = require('child_process');
 const { assertPackagingSucceeded } = require('./package-guard');
 
 const ROOT_DIR = path.join(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
-const EMBEDDING_MODEL_ID = 'Xenova/multilingual-e5-large';
-const EMBEDDING_MODEL_SHA256 = '0a8d65db9a36f810ba5da15249f13145fcdc7890e6656f1fd38cd8b7c4db1fca';
-const EMBEDDING_MODEL_ROOT = path.resolve(
-  process.env.OMNI_EMBEDDING_MODEL_ROOT || path.join(ROOT_DIR, 'brain-server', 'models')
-);
-
-function stagePinnedEmbeddingModel(destinationModelsRoot) {
-  const source = path.join(EMBEDDING_MODEL_ROOT, ...EMBEDDING_MODEL_ID.split('/'));
-  const onnx = path.join(source, 'onnx', 'model_quantized.onnx');
-  if (!fs.existsSync(onnx)) {
-    throw new Error(`Pinned ${EMBEDDING_MODEL_ID} is missing at ${onnx}. Set OMNI_EMBEDDING_MODEL_ROOT to the D-drive model root.`);
-  }
-  const actual = crypto.createHash('sha256').update(fs.readFileSync(onnx)).digest('hex');
-  if (actual !== EMBEDDING_MODEL_SHA256) {
-    throw new Error(`Pinned model SHA-256 mismatch: expected ${EMBEDDING_MODEL_SHA256}, got ${actual}`);
-  }
-  const destination = path.join(destinationModelsRoot, ...EMBEDDING_MODEL_ID.split('/'));
-  copyDir(source, destination);
-  console.log(`   ✅ 已固定 ${EMBEDDING_MODEL_ID} (${actual})`);
-}
 
 console.log('🚀 开始打包 Omni-Context 所有组件...\n');
 const failures = [];
@@ -63,7 +43,10 @@ try {
   const brainServerDir = path.join(DIST_DIR, 'brain-server');
   if (!fs.existsSync(brainServerDir)) fs.mkdirSync(brainServerDir, { recursive: true });
   copyDir(path.join(ROOT_DIR, 'brain-server', 'dist'), brainServerDir);
-  stagePinnedEmbeddingModel(path.join(brainServerDir, 'models'));
+  const outputModels = path.join(brainServerDir, 'models');
+  stageModels(modelSource(ROOT_DIR), outputModels);
+  stageNotices(brainServerDir);
+  verifyModels(outputModels);
   copyFile(path.join(ROOT_DIR, 'brain-server', 'package.json'), path.join(brainServerDir, 'package.json'));
   console.log('✅ Brain Server 构建完成');
 } catch (e) {
@@ -93,7 +76,7 @@ try {
     path.join(ROOT_DIR, 'brain-server', 'dist'),
     path.join(brainServerInTauri, 'dist')
   );
-  stagePinnedEmbeddingModel(path.join(brainServerInTauri, 'models'));
+  // npm run tauri:build prepares and verifies the same six artifacts.
   copyFile(
     path.join(ROOT_DIR, 'brain-server', 'package.json'),
     path.join(brainServerInTauri, 'package.json')
@@ -109,34 +92,7 @@ try {
     stdio: 'inherit',
   });
 
-  // 删 onnxruntime-web（浏览器版 ONNX，服务端永远不会加载，65MB 纯浪费）
-  const onnxWebDir = path.join(brainServerInTauri, 'node_modules', 'onnxruntime-web');
-  if (fs.existsSync(onnxWebDir)) {
-    console.log('   🧹 删除 onnxruntime-web（浏览器版 ONNX，服务端用不到）...');
-    fs.rmSync(onnxWebDir, { recursive: true, force: true });
-  }
-
-  // 内嵌 node.exe 到资源里，避免用户机器 Node 不在 PATH 时 brain-server 启动不了
-  const NODE_VERSION = 'v22.16.0';
-  const NODE_URL = `https://nodejs.org/dist/${NODE_VERSION}/win-x64/node.exe`;
-  const nodeCacheDir = path.join(ROOT_DIR, '.node-cache');
-  const cachedNode = path.join(nodeCacheDir, `node-${NODE_VERSION}-win-x64.exe`);
-  if (!fs.existsSync(cachedNode)) {
-    console.log(`   ⬇️  下载内嵌 Node.js ${NODE_VERSION} (一次性，~80MB)...`);
-    if (!fs.existsSync(nodeCacheDir)) fs.mkdirSync(nodeCacheDir, { recursive: true });
-    try {
-      execSync(
-        `powershell -NoProfile -Command "Invoke-WebRequest -Uri '${NODE_URL}' -OutFile '${cachedNode}'"`,
-        { stdio: 'inherit' }
-      );
-    } catch (err) {
-      console.warn('   ⚠️  Node.js 下载失败，安装包将依赖用户机器自带 Node:', err.message);
-    }
-  }
-  if (fs.existsSync(cachedNode)) {
-    copyFile(cachedNode, path.join(brainServerInTauri, 'node.exe'));
-    console.log('   ✅ 已内嵌 node.exe');
-  }
+  // The prebuild validates the intact dependency lock and embeds its own Node.
 
   // 构建 Tauri 应用（使用 tauri.prod.conf.json：去掉 unsafe-eval、收紧 connect-src）
   execSync('cd desktop-daemon && npm run tauri:build', { stdio: 'inherit' });

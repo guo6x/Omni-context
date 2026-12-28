@@ -68,7 +68,7 @@ cd desktop-daemon && npm install
 cd ../brain-server && npm install
 ```
 
-### 本地 Embedding 模型（安装与校验）
+### 桌面离线资源（E5 与英文、简体中文 OCR）
 
 向量检索默认使用本地模型（`EMBEDDING_MODE=local`），不联网、不上传数据。
 产品基线固定使用 **E5-large**；E5-small 仅作为旧档案/小内存环境的可选替代。
@@ -82,23 +82,19 @@ cd ../brain-server && npm install
 > `brain-server/src/embedding/profiles.ts` 的 `modelSha256` 一致；如不一致，以
 > `profiles.ts` 为准并修正本表。
 
-安装（需要网络，首次一次性）：
+从仓库根目录运行一次下载命令。它只在构建时访问 [E5 固定版本](https://huggingface.co/Xenova/multilingual-e5-large/tree/a19b072cb4f0cc8bf98b4e46f90a787a61380979) 和 Tesseract.js 的 [英文](https://www.npmjs.com/package/@tesseract.js-data/eng/v/1.0.0)及[简体中文](https://www.npmjs.com/package/@tesseract.js-data/chi_sim/v/1.0.0)语言包。共约 557 MiB，使用 Node 22。安装后的本地搜索与 OCR 无需再下载这些文件。
 
 ```bash
-cd brain-server
-node download-embed-model.mjs Xenova/multilingual-e5-large   # 支持代理/镜像，见脚本头注释
+node desktop-daemon/scripts/offline-models.cjs --fetch
 ```
 
-校验（离线，任何时候）：
+默认缓存为 `brain-server/models`。离线构建可将 `OMNI_EMBEDDING_MODEL_ROOT` 设为同时包含 `Xenova/` 和 `tessdata/` 的本地目录，跳过下载。构建脚本按清单复制六个文件并复核大小及 SHA-256，结果写入 `brain-server/bundle-inputs.json` 的 `models_sha256`。已有文件校验失败时先移走出错文件再重新获取。资源目录不应存放个人数据、设置或其他模型。
+
+若要单独核对已打包或安装的模型，请将下方路径换成对应的 `brain-server/models` 目录。
 
 ```bash
-# 对比模型文件哈希与 profiles.ts 中的 modelSha256
-node -e "const {createHash}=require('crypto');const{readFileSync}=require('fs');const p='models/Xenova/multilingual-e5-large/onnx/model_quantized.onnx';console.log(createHash('sha256').update(readFileSync(p)).digest('hex'))"
-# 期望输出: 0a8d65db9a36f810ba5da15249f13145fcdc7890e6656f1fd38cd8b7c4db1fca
+node desktop-daemon/scripts/offline-models.cjs --verify desktop-daemon/src-tauri/brain-server/models
 ```
-
-打包时 `scripts/package-all.js` 会对内嵌模型强制校验哈希，不一致即中止，防止
-静默混用不同模型权重。
 
 ## 开发模式
 
@@ -116,41 +112,21 @@ npm run tauri:dev
 
 ## 打包桌面应用
 
-### 一键构建（推荐）
+### Windows x64 NSIS
 
-跨平台打包脚本会自动完成 Brain Server 构建、内嵌 Node、前端构建和 Tauri 打包：
-
-```bash
-# 在仓库根目录运行
-node scripts/build-desktop-only.js
-```
-
-脚本会根据当前操作系统自动检测 `node` 二进制名称（Windows: `node.exe`，macOS/Linux: `node`）。
-
-### 单独构建 Tauri
-
-如果 Brain Server 已就绪，只需要 Tauri 打包：
+准备好上述离线资源后，可从仓库根目录运行 `node scripts/build-desktop-only.js`。单独构建时使用以下命令，先安装开发依赖和内嵌服务的生产依赖。
 
 ```bash
+npm ci --prefix brain-server
+npm ci --prefix desktop-daemon
+cp brain-server/package.json brain-server/package-lock.json desktop-daemon/src-tauri/brain-server/
+npm ci --prefix desktop-daemon/src-tauri/brain-server --omit=dev --no-audit --no-fund
 cd desktop-daemon
+npm run build
 npm run tauri:build
 ```
 
-### 手动打包（理解每一步）
-
-```bash
-# 构建 Brain Server 并集成到桌面应用资源目录
-cd brain-server
-npm install && npm run build
-cd ../desktop-daemon
-mkdir -p src-tauri/brain-server
-cp -r ../brain-server/dist/* src-tauri/brain-server/dist/
-cp ../brain-server/package.json src-tauri/brain-server/
-
-# 构建前端 + 打包桌面应用
-npm run build
-npm run tauri build
-```
+私人 Alpha 需使用干净提交，在准备好上述三组依赖后从 `desktop-daemon` 目录改用 `node scripts/build-private-alpha.cjs`。请先将 `CARGO_TARGET_DIR` 设为独立的绝对路径。该脚本会构建前端，使用独立应用标识，并在打包后再次检查资源。仅适用于没有使用过 Omni 的账户。不要用它覆盖日常客户端。构建成功不代表同意发布或邀请试用。
 
 ### 打包产物位置
 

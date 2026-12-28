@@ -43,7 +43,13 @@ jobs:
 
       - name: Bundle Brain Server for Tauri
         run: |
-          node scripts/package-all.js
+          node desktop-daemon/scripts/offline-models.cjs --fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item brain-server/package.json,brain-server/package-lock.json -Destination desktop-daemon/src-tauri/brain-server/
+          npm ci --prefix desktop-daemon/src-tauri/brain-server --omit=dev --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node desktop-daemon/scripts/prepare-brain-bundle.cjs
+        shell: pwsh
 
       - name: Build Tauri App
         uses: tauri-apps/tauri-action@v0
