@@ -7,15 +7,15 @@ import { GraphRAGExtractor } from '../src/graphrag/extractor.js';
 import { McpBusinessDispatcher } from '../src/mcp/dispatch.js';
 
 function fixtureVector(_text: string): number[] {
-  const vector = new Array(384).fill(0);
+  const vector = new Array(1024).fill(0);
   vector[0] = 1;
   return vector;
 }
 
 const fixtureEmbeddingService = {
   getStatus: () => 'local' as const,
-  embed: async (text: string) => ({ embedding: fixtureVector(text), dimensions: 384, model: 'synthetic-test' }),
-  embedQuery: async (text: string) => ({ embedding: fixtureVector(text), dimensions: 384, model: 'synthetic-test' }),
+  embed: async (text: string) => ({ embedding: fixtureVector(text), dimensions: 1024, model: 'synthetic-test' }),
+  embedQuery: async (text: string) => ({ embedding: fixtureVector(text), dimensions: 1024, model: 'synthetic-test' }),
 };
 
 describe('save_decision idempotency', () => {

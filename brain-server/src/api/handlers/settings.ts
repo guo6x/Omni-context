@@ -54,7 +54,7 @@ export const handleSettingsRoutes = [
 
       // 2. 检查 Embedding 状态
       let embeddingStatus = ctx.embeddingService.getStatus();
-      if (embeddingStatus === 'pending') {
+      if (embeddingStatus === 'pending' && ctx.embeddingService.getConfiguredMode?.() === 'local') {
         try {
           await ctx.embeddingService.embedPassage('healthcheck');
         } catch (err) {
@@ -63,6 +63,8 @@ export const handleSettingsRoutes = [
         embeddingStatus = ctx.embeddingService.getStatus();
       }
       const embeddingInfo = ctx.embeddingService.getInfo();
+      const index = await ctx.db.embeddingIndexStatus(ctx.embeddingService)
+        .catch(() => ({ state: 'unavailable', localRebuild: false }));
 
       // 3. 检查 LLM 状态
       const llmConfig = ctx.extractor.getLlmConfig();
@@ -84,11 +86,13 @@ export const handleSettingsRoutes = [
       }
 
       // 6. 汇总总体健康状况（有降级项则 ok 为 false）
-      const ok = embeddingStatus !== 'hash-fallback' && llmEnabled && ocrReady;
+      const ok = (embeddingStatus === 'local' || embeddingStatus === 'api')
+        && index.state === 'ready' && llmEnabled && ocrReady;
 
       sendResponse(res, 200, {
         ok,
         embedding: {
+          index,
           status: embeddingStatus,
           mode: embeddingInfo.mode,
           model: embeddingInfo.model,

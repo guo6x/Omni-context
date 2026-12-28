@@ -11,7 +11,7 @@ import * as sqliteVec from 'sqlite-vec';
 import { ENTITY_TYPES, NOTIFICATION_TYPES, RELATIONSHIP_TYPES } from '../schema/domain.js';
 import type { BehaviorEventInput } from '../behavior/events.js';
 import type { EmbeddingService } from '../embedding/service.js';
-import type { EmbeddingUsageProfile } from '../embedding/profiles.js';
+import { E5_LARGE_USAGE_PROFILE, embeddingProfileFingerprint, type EmbeddingUsageProfile } from '../embedding/profiles.js';
 import {
   ASSERTION_SERIALIZATION_VERSION,
   ENTITY_SERIALIZATION_VERSION,
@@ -70,6 +70,16 @@ export interface EmbeddingIndexSpec {
   dimension: number;
   usageProfileVersion: string;
   serializationVersion: string;
+}
+
+type RebuildProgress = { phase: 'entities' | 'assertions' | 'archives'; done: number; total: number };
+
+function indexSpecs(profile: EmbeddingUsageProfile): EmbeddingIndexSpec[] {
+  return (['vec_entities', 'vec_assertions'] as const).map((indexName) => ({
+    indexName, modelId: profile.modelId, modelRevision: profile.modelRevision,
+    dimension: profile.dimension, usageProfileVersion: profile.usageProfileVersion,
+    serializationVersion: indexName === 'vec_entities' ? ENTITY_SERIALIZATION_VERSION : ASSERTION_SERIALIZATION_VERSION,
+  }));
 }
 
 export interface EmbeddingIndexManifestRow {
@@ -142,6 +152,31 @@ export interface ImportJobReceipt {
   error_code?: 'process_interrupted' | 'job_failed';
   updated_at: number;
 }
+
+// New and rebuilt indexes must invalidate vectors on the same edits.
+const ASSERTION_VECTOR_TRIGGERS = `
+  CREATE TRIGGER IF NOT EXISTS invalidate_assertion_vector_after_update
+  AFTER UPDATE OF subject_id, predicate, original_predicate, object_id, literal_value,
+    literal_type, confidence, source_span, provenance, observed_at, event_time, valid_from, valid_until,
+    invalidated_at, invalidation_reason ON assertions
+  BEGIN
+    DELETE FROM vec_assertions WHERE assertion_id = NEW.id;
+    DELETE FROM assertion_embedding_metadata WHERE assertion_id = NEW.id;
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS invalidate_assertions_after_entity_text_update
+  AFTER UPDATE OF name, description, metadata ON entities
+  BEGIN
+    DELETE FROM vec_assertions
+      WHERE assertion_id IN (
+        SELECT id FROM assertions WHERE subject_id = NEW.id OR object_id = NEW.id
+      );
+    DELETE FROM assertion_embedding_metadata
+      WHERE assertion_id IN (
+        SELECT id FROM assertions WHERE subject_id = NEW.id OR object_id = NEW.id
+      );
+  END;
+`;
 
 const MIGRATIONS: Migration[] = [
   {
@@ -246,7 +281,7 @@ const MIGRATIONS: Migration[] = [
       -- 注意：此表通过 sqlite-vec 扩展创建，需要先加载扩展
       CREATE VIRTUAL TABLE IF NOT EXISTS vec_entities USING vec0(
         entity_id TEXT PRIMARY KEY,
-        embedding FLOAT[384]
+        embedding FLOAT[${E5_LARGE_USAGE_PROFILE.dimension}]
       );
     `,
   },
@@ -843,7 +878,7 @@ const MIGRATIONS: Migration[] = [
     up: `
       CREATE VIRTUAL TABLE IF NOT EXISTS vec_assertions USING vec0(
         assertion_id TEXT PRIMARY KEY,
-        embedding FLOAT[1024]
+        embedding FLOAT[${E5_LARGE_USAGE_PROFILE.dimension}]
       );
     `,
   },
@@ -851,29 +886,7 @@ const MIGRATIONS: Migration[] = [
     version: 27,
     name: 'invalidate_stale_embedding_rows',
     requiresVec: true,
-    up: `
-      CREATE TRIGGER IF NOT EXISTS invalidate_assertion_vector_after_update
-      AFTER UPDATE OF subject_id, predicate, original_predicate, object_id, literal_value,
-        source_span, provenance, observed_at, event_time, valid_from, valid_until,
-        invalidated_at, invalidation_reason ON assertions
-      BEGIN
-        DELETE FROM vec_assertions WHERE assertion_id = NEW.id;
-        DELETE FROM assertion_embedding_metadata WHERE assertion_id = NEW.id;
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS invalidate_assertions_after_entity_text_update
-      AFTER UPDATE OF name, description, metadata ON entities
-      BEGIN
-        DELETE FROM vec_assertions
-          WHERE assertion_id IN (
-            SELECT id FROM assertions WHERE subject_id = NEW.id OR object_id = NEW.id
-          );
-        DELETE FROM assertion_embedding_metadata
-          WHERE assertion_id IN (
-            SELECT id FROM assertions WHERE subject_id = NEW.id OR object_id = NEW.id
-          );
-      END;
-    `,
+    up: ASSERTION_VECTOR_TRIGGERS,
   },
   {
     version: 28,
@@ -1062,13 +1075,7 @@ export class Database {
   private transactionGate: Promise<void> | null = null;
   private releaseTransactionGate: (() => void) | null = null;
   private transactionContext = new AsyncLocalStorage<{ active: boolean }>();
-  // vec_entities 当前维度。migration v4 建表时为 384，但实际维度可能因
-  // embedding 模型不同而变（如 OpenAI 1536、bge 768/1024）。首次同步时
-  // 从 sqlite_master 读取真实维度，写入维度不符则按需重建表。
-  private vecDimension: number = 384;
-  private vecDimensionResolved: boolean = false;
-  private assertionVecDimension: number = 1024;
-  private assertionVecDimensionResolved: boolean = false;
+  private rebuildProgress: RebuildProgress | null = null;
   private embeddingService: EmbeddingService | null = null;
 
   constructor(
@@ -1252,9 +1259,27 @@ export class Database {
     const now = new Date().toISOString();
     const tagsStr = entity.tags ? JSON.stringify(entity.tags) : null;
     const metadataStr = entity.metadata ? JSON.stringify(entity.metadata) : null;
-    const embeddingBlob = entity.embedding ? encodeEmbedding(entity.embedding) : null;
     const isMergedAlias = typeof entity.metadata?.merged_into === 'string'
       && entity.metadata.merged_into.length > 0;
+    let embedding = entity.embedding;
+    const service = this.embeddingService;
+    // Manual entries can bypass the resolver. A caller that explicitly passed
+    // embedding: undefined already tried (e.g. a timed-out decision save).
+    if (!('embedding' in entity) && !isMergedAlias && service && this.usesDesktopProfile(service)
+      && process.env.OMNI_EVALUATION_MODE !== '1'
+      && (await this.getEmbeddingIndexManifest('vec_entities'))?.dimension === E5_LARGE_USAGE_PROFILE.dimension) {
+      try {
+        const result = await service.embedPassage(serializeEntityPassage({
+          ...entity, id, description: entity.description || '', created_at: now, updated_at: now,
+          access_count: entity.access_count || 0, last_accessed: now,
+        }));
+        if (result.model === E5_LARGE_USAGE_PROFILE.modelId) embedding = result.embedding;
+      } catch {
+        // The original note remains usable. Diagnostics will show incomplete coverage.
+      }
+    }
+    if (service?.getStatus?.() === 'hash-fallback') embedding = undefined;
+    const embeddingBlob = embedding ? encodeEmbedding(embedding) : null;
 
     await this.run(
       `INSERT INTO entities (
@@ -1278,7 +1303,8 @@ export class Database {
       updated_at: now,
       source_file: entity.source_file,
       tags: entity.tags,
-      embedding: entity.embedding,
+      // Don't add a generated vector to an API response that did not request one.
+      embedding: service?.getStatus?.() === 'hash-fallback' ? undefined : entity.embedding,
       metadata: entity.metadata,
       last_accessed: now,
       access_count: entity.access_count || 0,
@@ -1292,9 +1318,9 @@ export class Database {
       timezone: entity.timezone,
     };
 
-    if (entity.embedding && !isMergedAlias) {
+    if (embedding && !isMergedAlias) {
       const passage = serializeEntityPassage(persisted);
-      await this._syncVecEmbedding(id, entity.embedding, this.contentSha256(passage));
+      await this._syncVecEmbedding(id, embedding, this.contentSha256(passage));
     }
 
     // 同步到 FTS5 全文检索
@@ -1812,7 +1838,7 @@ export class Database {
       fields.push('tags = ?');
       values.push(JSON.stringify(updates.tags));
     }
-    if (updates.embedding !== undefined) {
+    if (updates.embedding !== undefined && this.embeddingService?.getStatus?.() !== 'hash-fallback') {
       fields.push('embedding = ?');
       values.push(encodeEmbedding(updates.embedding));
     }
@@ -1853,9 +1879,11 @@ export class Database {
       values
     );
 
-    // 如果更新了 embedding，同步到 vec 表
-    if (updates.embedding !== undefined) {
-      await this._syncVecEmbedding(id, updates.embedding);
+    const textChanged = updates.name !== undefined || updates.type !== undefined || updates.description !== undefined
+      || updates.metadata !== undefined || updates.valid_until !== undefined;
+    if (updates.embedding !== undefined && !textChanged) {
+      const current = await this.get<any>('SELECT * FROM entities WHERE id = ?', [id]);
+      if (current) await this._syncVecEmbedding(id, updates.embedding, this.contentSha256(serializeEntityPassage(this.rowToEntity(current))));
     }
 
     // 如果更新了文本字段，同步 FTS
@@ -1866,13 +1894,19 @@ export class Database {
         await this._syncFtsEntity(id, current.name, current.description || '', tags);
       }
     }
-    if (updates.name !== undefined || updates.description !== undefined || updates.metadata !== undefined) {
+    if (textChanged) {
       if (this.embeddingService) {
         const current = await this.get<any>('SELECT * FROM entities WHERE id = ?', [id]);
         if (current) {
           const entity = this.rowToEntity(current);
           const passage = serializeEntityPassage(entity);
           const result = await this.embeddingService.embedPassage(passage);
+          if (result.model === 'fallback-hash' || entity.metadata?.merged_into) {
+            await this.run('UPDATE entities SET embedding = NULL WHERE id = ?', [id]);
+            await this.run('DELETE FROM vec_entities WHERE entity_id = ?', [id]);
+            await this.run('DELETE FROM entity_embedding_metadata WHERE entity_id = ?', [id]);
+            return;
+          }
           await this.run('UPDATE entities SET embedding = ? WHERE id = ?', [encodeEmbedding(result.embedding), id]);
           await this._syncVecEmbedding(id, result.embedding, this.contentSha256(passage));
           const affected = await this.all<{ id: string }>(
@@ -2019,7 +2053,15 @@ export class Database {
          VALUES (?, ?, ?, '', ?)`,
         [`relationship:${id}`, relationship.source_id, relationship.type, relationship.description || ''],
       );
-      if (this.embeddingService) await this.indexAssertion(`relationship:${id}`);
+      if (this.embeddingService) {
+        try {
+          await this.indexAssertion(`relationship:${id}`);
+        } catch (error) {
+          if (process.env.OMNI_EVALUATION_MODE === '1') throw error;
+          // Keep an already persisted relationship. Missing rows are visible in Diagnostics.
+          console.warn('[assertion-index] Relationship indexing deferred');
+        }
+      }
     }
 
     return {
@@ -2640,17 +2682,14 @@ export class Database {
    */
   async vectorSearch(queryEmbedding: number[], limit: number = 10): Promise<VectorSearchResult[]> {
     if (this.vecEnabled) {
-      await this._resolveVecDimension();
-      if (queryEmbedding.length !== this.vecDimension) {
-        // A fresh install still has the legacy 384-dimensional entity table
-        // from migration v4, while the default profile produces 1024-
-        // dimensional embeddings. Until the explicit embedding rebuild is
-        // run, normal mode can safely search the durable entity blobs. An
-        // active manifest mismatch and evaluation mode remain fail-closed.
+      const dimension = await this.indexDimension('vec_entities');
+      if (queryEmbedding.length !== dimension) {
+        // Legacy unmanaged databases keep their durable blob search until
+        // an explicit rebuild. Managed and evaluation indexes fail closed.
         if (await this.canUseUnmanagedEntityVectorFallback(queryEmbedding.length)) {
           return this._vectorSearchFallback(queryEmbedding, limit);
         }
-        throw new Error(`ENTITY_VECTOR_DIMENSION_MISMATCH: index=${this.vecDimension} query=${queryEmbedding.length}`);
+        throw new Error(`ENTITY_VECTOR_DIMENSION_MISMATCH: index=${dimension} query=${queryEmbedding.length}`);
       }
       await this.assertEmbeddingIndexReady('vec_entities', queryEmbedding.length);
       return this._vectorSearchNative(queryEmbedding, limit);
@@ -2715,6 +2754,7 @@ export class Database {
       .map(row => {
         if (!row.embedding) return null;
         const storedEmbedding = decodeEmbedding(row.embedding);
+        if (storedEmbedding.length !== queryEmbedding.length) return null;
         const similarity = cosineSimilarity(queryEmbedding, storedEmbedding);
         return {
           id: row.id,
@@ -2749,10 +2789,13 @@ export class Database {
   private async _syncVecEmbedding(entityId: string, embedding: number[], contentSha256?: string): Promise<void> {
     if (!this.vecEnabled) return;
     try {
-      await this._resolveVecDimension();
-      if (embedding.length !== this.vecDimension) {
-        throw new Error(`ENTITY_VECTOR_DIMENSION_MISMATCH: index=${this.vecDimension} value=${embedding.length}`);
+      if (this.embeddingService?.getStatus?.() === 'hash-fallback') return;
+      const dimension = await this.indexDimension('vec_entities');
+      if (embedding.length !== dimension) {
+        throw new Error(`ENTITY_VECTOR_DIMENSION_MISMATCH: index=${dimension} value=${embedding.length}`);
       }
+      const manifest = await this.getEmbeddingIndexManifest('vec_entities');
+      if (manifest && this.embeddingService && !this.compatibleManifest(manifest, this.embeddingService)) return;
       const vecBlob = Buffer.from(new Float32Array(embedding).buffer);
       // 先尝试删除旧记录（vec0 不支持 UPSERT）
       await this.run('DELETE FROM vec_entities WHERE entity_id = ?', [entityId]);
@@ -2760,7 +2803,6 @@ export class Database {
         'INSERT INTO vec_entities (entity_id, embedding) VALUES (?, ?)',
         [entityId, vecBlob]
       );
-      const manifest = await this.getEmbeddingIndexManifest('vec_entities');
       if (manifest && contentSha256) {
         await this.run(
           `INSERT INTO entity_embedding_metadata(
@@ -2784,19 +2826,12 @@ export class Database {
     }
   }
 
-  /** 从 sqlite_master 读取 vec_entities 的真实声明维度（只做一次） */
-  private async _resolveVecDimension(): Promise<void> {
-    if (this.vecDimensionResolved) return;
-    this.vecDimensionResolved = true;
-    try {
-      const row = await this.get<{ sql: string }>(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vec_entities'"
-      );
-      const m = row?.sql?.match(/\[\s*(\d+)\s*\]/);
-      if (m) this.vecDimension = parseInt(m[1], 10);
-    } catch {
-      /* 读不到则保留默认 384 */
-    }
+  // A different connection (desktop, MCP, CLI) may have just committed a rebuild.
+  private async indexDimension(name: EmbeddingIndexSpec['indexName']): Promise<number> {
+    const row = await this.get<{ sql: string }>(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", [name],
+    );
+    return Number(row?.sql?.match(/\[\s*(\d+)\s*\]/)?.[1] ?? 0);
   }
 
   // ===================== Notifications (Agent Insights) =====================
@@ -3482,39 +3517,54 @@ export class Database {
     };
   }
 
-  /**
-   * Phase 3 guard: verify the resumable shadow build is internally consistent
-   * BEFORE it is swapped in. Called by rebuildAllEmbeddings unless explicitly
-   * disabled. Prevents silent mixing of old/new embedding generations.
-   */
+  /** Validate the actual staged vectors and source text, including resumed rows. */
   private async verifyEmbeddingShadowBuildConsistency(
-    profile: EmbeddingUsageProfile,
-    entityDone: number,
-    assertionDone: number,
+    profile: EmbeddingUsageProfile, entityDone: number, assertionDone: number,
   ): Promise<void> {
-    const entityRows = await this.all<any>(
-      'SELECT entity_id AS id, embedding_model, dimension, serialization_version, normalized FROM entity_embedding_metadata_build',
-    );
-    const assertionRows = await this.all<any>(
-      'SELECT assertion_id AS id, embedding_model, dimension, serialization_version, normalized FROM assertion_embedding_metadata_build',
-    );
-    const problems: string[] = [];
-    for (const row of entityRows) {
-      if (row.embedding_model !== profile.modelId) problems.push(`entity:${row.id} model=${row.embedding_model}`);
-      if (Number(row.dimension) !== Number(profile.dimension)) problems.push(`entity:${row.id} dim=${row.dimension}`);
-      if (row.serialization_version !== ENTITY_SERIALIZATION_VERSION) problems.push(`entity:${row.id} serial=${row.serialization_version}`);
-      if (row.normalized !== (profile.normalize ? 1 : 0)) problems.push(`entity:${row.id} normalized=${row.normalized}`);
-    }
-    for (const row of assertionRows) {
-      if (row.embedding_model !== profile.modelId) problems.push(`assertion:${row.id} model=${row.embedding_model}`);
-      if (Number(row.dimension) !== Number(profile.dimension)) problems.push(`assertion:${row.id} dim=${row.dimension}`);
-      if (row.serialization_version !== ASSERTION_SERIALIZATION_VERSION) problems.push(`assertion:${row.id} serial=${row.serialization_version}`);
-      if (row.normalized !== (profile.normalize ? 1 : 0)) problems.push(`assertion:${row.id} normalized=${row.normalized}`);
-    }
-    if (entityRows.length !== entityDone) problems.push(`entity count: build=${entityRows.length} done=${entityDone}`);
-    if (assertionRows.length !== assertionDone) problems.push(`assertion count: build=${assertionRows.length} done=${assertionDone}`);
-    if (problems.length > 0) {
-      throw new Error(`EMBEDDING_SERIALIZATION_MIX: ${problems.slice(0, 20).join('; ')}`);
+    for (const spec of indexSpecs(profile)) {
+      const entities = spec.indexName === 'vec_entities';
+      const count = entities ? entityDone : assertionDone;
+      const metadata = entities ? 'entity_embedding_metadata_build' : 'assertion_embedding_metadata_build';
+      const key = entities ? 'entity_id' : 'assertion_id';
+      const summary = await this.get<{ rows: number; mismatches: number }>(
+        `SELECT COUNT(*) AS rows, COUNT(*) FILTER (WHERE embedding_model IS NOT ? OR model_revision IS NOT ?
+          OR dimension IS NOT ? OR usage_profile_version IS NOT ? OR serialization_version IS NOT ?
+          OR normalized IS NOT ?) AS mismatches FROM ${metadata}`,
+        [spec.modelId, spec.modelRevision, spec.dimension, spec.usageProfileVersion,
+          spec.serializationVersion, profile.normalize ? 1 : 0],
+      );
+      if (summary?.rows !== count || summary.mismatches) throw new Error('EMBEDDING_SERIALIZATION_MIX');
+      const vectors = await this.all<{ id: string; embedding: Buffer; durable?: Buffer }>(
+        `SELECT v.${key} AS id, v.embedding ${entities ? ', d.embedding AS durable' : ''}
+         FROM ${spec.indexName}_build v
+         ${entities ? 'LEFT JOIN entity_embedding_values_build d ON d.entity_id = v.entity_id' : ''}`,
+      );
+      if (vectors.length !== count) throw new Error('EMBEDDING_INVALID_SHADOW_COUNT');
+      const ids = new Set<string>();
+      for (const row of vectors) {
+        const values = decodeEmbeddingF32(row.embedding);
+        if (values.length !== spec.dimension || !values.every(Number.isFinite) || !values.some(Boolean)) {
+          throw new Error('EMBEDDING_INVALID_SHADOW_VECTOR');
+        }
+        if (entities && (!row.durable || !row.embedding.equals(Buffer.from(new Float32Array(decodeEmbedding(row.durable)).buffer)))) {
+          throw new Error('EMBEDDING_INVALID_SHADOW_BLOB');
+        }
+        ids.add(row.id);
+      }
+
+      const sources = await this.all<any>(entities
+        ? `SELECT e.id, e.name, e.type, e.description, e.metadata, e.valid_until, m.content_sha256
+           FROM entities e LEFT JOIN entity_embedding_metadata_build m ON m.entity_id=e.id
+           WHERE COALESCE(json_extract(e.metadata, '$.merged_into'), '') = ''`
+        : `SELECT a.*, s.name AS subject_name, o.name AS object_name, m.content_sha256
+           FROM assertions a LEFT JOIN assertion_embedding_metadata_build m ON m.assertion_id=a.id
+           JOIN entities s ON s.id=a.subject_id LEFT JOIN entities o ON o.id=a.object_id WHERE a.invalidated_at IS NULL`);
+      if (sources.length !== count) throw new Error('EMBEDDING_SOURCE_CHANGED');
+      for (const row of sources) {
+        const passage = entities ? serializeEntityPassage(this.rowToEntity(row))
+          : serializeAssertionPassage({ assertion: this.assertionFromRow(row), subjectName: row.subject_name, objectName: row.object_name || undefined });
+        if (!ids.delete(row.id) || row.content_sha256 !== this.contentSha256(passage)) throw new Error('EMBEDDING_SOURCE_CHANGED');
+      }
     }
   }
 
@@ -3566,10 +3616,6 @@ export class Database {
     await this.run(`CREATE VIRTUAL TABLE vec_assertions USING vec0(
       assertion_id TEXT PRIMARY KEY, embedding FLOAT[${expected.get('vec_assertions')!.dimension}]
     )`);
-    this.vecDimension = expected.get('vec_entities')!.dimension;
-    this.assertionVecDimension = expected.get('vec_assertions')!.dimension;
-    this.vecDimensionResolved = true;
-    this.assertionVecDimensionResolved = true;
   }
 
   async activateEmbeddingIndex(indexName: EmbeddingIndexSpec['indexName'], contentCount: number): Promise<void> {
@@ -3623,6 +3669,21 @@ export class Database {
        WHERE index_name=?`,
       [indexName],
     );
+  }
+
+  /** Restore source records across generations without replaying stale vector snapshots. */
+  async refreshRevertedAlias(aliasId: string): Promise<void> {
+    const service = this.embeddingService;
+    const manifest = await this.getEmbeddingIndexManifest('vec_entities');
+    if (!manifest || !service || !this.usesDesktopProfile(service)
+      || !this.compatibleManifest(manifest, service) || process.env.OMNI_EVALUATION_MODE === '1') return;
+    const row = await this.get<any>('SELECT * FROM entities WHERE id=?', [aliasId]);
+    if (!row) return;
+    const passage = serializeEntityPassage(this.rowToEntity(row));
+    const result = await service.embedPassage(passage).catch(() => null);
+    if (!result || result.model !== manifest.model_id || result.dimensions !== manifest.dimension) return;
+    await this.run('UPDATE entities SET embedding=? WHERE id=?', [encodeEmbedding(result.embedding), aliasId]);
+    await this._syncVecEmbedding(aliasId, result.embedding, this.contentSha256(passage));
   }
 
   private assertionFromRow(row: any): Assertion {
@@ -3686,11 +3747,8 @@ export class Database {
     }
     const resolved = await this.getResolvedAssertion(assertionId);
     if (!resolved) throw new Error(`Assertion not found for embedding: ${assertionId}`);
-    // A fresh install may have the legacy vec table but no explicit manifest
-    // until the user selects a profile and runs the rebuild. Keep the durable
-    // assertion available in that normal-mode state; evaluation mode remains
-    // fail-closed and an existing manifest still enforces its dimension and
-    // lifecycle contract below.
+    // Legacy databases remain usable before the user opts into reindexing.
+    if (resolved.assertion.invalidated_at) return;
     const existingManifest = await this.getEmbeddingIndexManifest('vec_assertions');
     if (!existingManifest) {
       if (process.env.OMNI_EVALUATION_MODE === '1') {
@@ -3698,7 +3756,9 @@ export class Database {
       }
       return;
     }
+    if (process.env.OMNI_EVALUATION_MODE !== '1' && !this.compatibleManifest(existingManifest, this.embeddingService)) return;
     const result = await this.embeddingService.embedPassage(resolved.passage);
+    if (result.model === 'fallback-hash') return;
     const manifest = await this.getWritableEmbeddingManifest('vec_assertions', result.dimensions);
     const blob = Buffer.from(new Float32Array(result.embedding).buffer);
     await this.run('DELETE FROM vec_assertions WHERE assertion_id = ?', [assertionId]);
@@ -3728,9 +3788,9 @@ export class Database {
     options: { asOf?: string; includeHistorical?: boolean } = {},
   ): Promise<AssertionVectorSearchResult[]> {
     if (!this.vecEnabled) throw new Error('ASSERTION_VECTOR_SEARCH_REQUIRES_SQLITE_VEC');
-    await this._resolveAssertionVecDimension();
-    if (queryEmbedding.length !== this.assertionVecDimension) {
-      throw new Error(`ASSERTION_VECTOR_DIMENSION_MISMATCH: index=${this.assertionVecDimension} query=${queryEmbedding.length}`);
+    const dimension = await this.indexDimension('vec_assertions');
+    if (queryEmbedding.length !== dimension) {
+      throw new Error(`ASSERTION_VECTOR_DIMENSION_MISMATCH: index=${dimension} query=${queryEmbedding.length}`);
     }
     await this.assertEmbeddingIndexReady('vec_assertions', queryEmbedding.length);
     const asOf = options.asOf || new Date().toISOString();
@@ -3762,69 +3822,239 @@ export class Database {
     });
   }
 
+  private async writeActiveIndexes(
+    profile: EmbeddingUsageProfile & { fingerprint: string }, entityDone: number, assertionDone: number,
+  ): Promise<void> {
+    const switchedAt = new Date().toISOString();
+    for (const spec of indexSpecs(profile)) {
+      await this.run(
+        `INSERT INTO embedding_index_manifests(
+          index_name, model_id, model_revision, dimension, usage_profile_version,
+          serialization_version, status, created_at, activated_at, content_count
+        ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+        [spec.indexName, spec.modelId, spec.modelRevision, spec.dimension,
+          spec.usageProfileVersion, spec.serializationVersion, switchedAt, switchedAt,
+          spec.indexName === 'vec_entities' ? entityDone : assertionDone],
+      );
+    }
+    await this.setMeta('embedding_model', profile.modelId);
+    await this.setMeta('embedding_usage_profile', profile.fingerprint);
+    await this.run("DELETE FROM app_meta WHERE key='embedding_rebuild_required'");
+  }
+
+  // Only claim an empty, unmanaged database. Startup must never embed user
+  // content, replace a custom profile or implicitly resume a legacy rebuild.
+  async initializeEmptyEmbeddingIndexes(service: EmbeddingService): Promise<void> {
+    if (!this.vecEnabled || process.env.OMNI_EVALUATION_MODE === '1' || !this.usesDesktopProfile(service)) return;
+    await this.withTransaction(async () => {
+      const existing = await this.get(`
+        SELECT 1 WHERE EXISTS (SELECT 1 FROM embedding_index_manifests)
+          OR EXISTS (SELECT 1 FROM entities) OR EXISTS (SELECT 1 FROM assertions)
+          OR EXISTS (SELECT 1 FROM archival_memory)
+          OR EXISTS (SELECT 1 FROM entity_embedding_metadata) OR EXISTS (SELECT 1 FROM assertion_embedding_metadata)
+          OR EXISTS (SELECT 1 FROM app_meta WHERE key IN ('embedding_rebuild_state','embedding_rebuild_required','embedding_usage_profile'))
+      `);
+      if (existing) return;
+      const profile = service.getUsageProfile();
+      for (const spec of indexSpecs(profile)) {
+        if (await this.indexDimension(spec.indexName) !== profile.dimension
+          || await this.get(`SELECT 1 FROM ${spec.indexName} LIMIT 1`)) return;
+      }
+      await this.writeActiveIndexes(profile, 0, 0);
+    });
+  }
+
+  usesDesktopProfile(service: EmbeddingService): boolean {
+    return service.getConfiguredMode?.() === 'local'
+      && service.getUsageProfile().fingerprint === embeddingProfileFingerprint(E5_LARGE_USAGE_PROFILE);
+  }
+
+  private compatibleManifest(row: EmbeddingIndexManifestRow, service: EmbeddingService): boolean {
+    const profile = service.getUsageProfile();
+    return row.dimension === profile.dimension && row.model_id === profile.modelId && row.model_revision === profile.modelRevision
+      && row.usage_profile_version === profile.usageProfileVersion
+      && row.serialization_version === (row.index_name === 'vec_entities' ? ENTITY_SERIALIZATION_VERSION : ASSERTION_SERIALIZATION_VERSION);
+  }
+
+  async embeddingIndexStatus(service: EmbeddingService) {
+    const profile = service.getUsageProfile();
+    const dimensions = {
+      entities: await this.indexDimension('vec_entities'), assertions: await this.indexDimension('vec_assertions'),
+      target: profile.dimension,
+    };
+    const localRebuild = this.vecEnabled && this.usesDesktopProfile(service) && process.env.OMNI_EVALUATION_MODE !== '1';
+    const manifests = await this.getEmbeddingIndexManifests();
+    const matches = indexSpecs(profile).every(spec => manifests.some(row =>
+      row.index_name === spec.indexName && row.status === 'active' && this.compatibleManifest(row, service)));
+    const flags = await this.all<{ key: string }>(
+      "SELECT key FROM app_meta WHERE key IN ('embedding_rebuild_state','embedding_rebuild_required')",
+    );
+    const status = { dimensions, localRebuild, progress: this.rebuildProgress };
+    if (!this.vecEnabled) return { ...status, state: 'unavailable' };
+    if (status.progress) return { ...status, state: 'rebuilding' };
+    if (flags.some(row => row.key === 'embedding_rebuild_state')) return { ...status, state: 'interrupted' };
+    if (!matches || flags.length || dimensions.entities !== profile.dimension || dimensions.assertions !== profile.dimension) {
+      return { ...status, state: 'needs_rebuild' };
+    }
+    // A dimension alone does not prove that imported or newly edited rows have vectors.
+    // Avoid materializing embeddings, resolving assertion text or invoking a model here.
+    const coverage = await this.get<{ complete: number }>(`
+      SELECT (entities = entity_meta AND entities = entity_vectors
+         AND assertions = assertion_meta AND assertions = assertion_vectors) AS complete
+      FROM (SELECT
+        (SELECT COUNT(*) FROM entities WHERE COALESCE(json_extract(metadata, '$.merged_into'), '') = '') AS entities,
+        (SELECT COUNT(*) FROM entity_embedding_metadata) AS entity_meta,
+        (SELECT COUNT(*) FROM vec_entities) AS entity_vectors,
+        (SELECT COUNT(*) FROM assertions WHERE invalidated_at IS NULL) AS assertions,
+        (SELECT COUNT(*) FROM assertion_embedding_metadata) AS assertion_meta,
+        (SELECT COUNT(*) FROM vec_assertions) AS assertion_vectors)
+    `);
+    const oldArchive = localRebuild && await this.get(
+      'SELECT 1 FROM archival_memory WHERE embedding IS NOT NULL AND length(embedding) <> ? LIMIT 1',
+      [profile.dimension * Float64Array.BYTES_PER_ELEMENT],
+    );
+    return { ...status, state: coverage?.complete && !oldArchive ? 'ready' : 'needs_rebuild' };
+  }
+
   async rebuildAllEmbeddings(
     service: EmbeddingService,
-    onProgress?: (progress: { phase: 'entities' | 'assertions'; done: number; total: number }) => void,
-    options: { verifyBeforeActivate?: boolean } = {},
+    onProgress?: (progress: RebuildProgress) => void,
+    // Retain the public call shape. Verification is mandatory even for older callers.
+    _options: { verifyBeforeActivate?: boolean } = {},
   ): Promise<{ entities: number; assertions: number }> {
-    this.attachEmbeddingService(service);
+    if (!this.vecEnabled) throw new Error('EMBEDDING_INDEX_REBUILD_REQUIRES_SQLITE_VEC');
+    if (this.rebuildProgress) throw new Error('EMBEDDING_REBUILD_IN_PROGRESS');
+    this.rebuildProgress = { phase: 'entities', done: 0, total: 0 };
+    try {
+      if (service.getConfiguredMode?.() === 'local') {
+        const probe = await service.embedQuery('Omni-Context local index preflight');
+        const info = service.getInfo();
+        if (info.status !== 'local' || !info.modelSha256Verified || probe.model !== info.model
+          || probe.dimensions !== service.getUsageProfile().dimension) {
+          throw new Error('EMBEDDING_LOCAL_MODEL_UNAVAILABLE');
+        }
+      }
+      return await this.buildEmbeddingIndexes(service, progress => {
+        this.rebuildProgress = progress;
+        onProgress?.(progress);
+      });
+    } finally {
+      this.rebuildProgress = null;
+    }
+  }
+
+  // Archival semantic search reads its own durable Float64 blobs. Recreate
+  // those on the desktop only: a remote rebuild must not gain new inputs.
+  private async stageDesktopArchives(
+    embed: (passage: string) => Promise<number[]>, assertOwner: () => Promise<void>,
+    onProgress: (progress: RebuildProgress) => void,
+  ): Promise<number> {
+    const ids = await this.all<{ id: string }>('SELECT id FROM archival_memory ORDER BY id');
+    for (const [i, { id }] of ids.entries()) {
+      const row = await this.get<{ content: string; hash: string | null }>(
+        `SELECT a.content, b.hash FROM archival_memory a
+         LEFT JOIN archival_embeddings_build b ON a.id=b.id WHERE a.id=?`, [id],
+      );
+      if (!row) throw new Error('EMBEDDING_SOURCE_CHANGED');
+      const hash = this.contentSha256(row.content);
+      if (hash !== row.hash) {
+        const vector = row.content.trim() ? encodeEmbedding(await embed(row.content)) : null;
+        await this.withTransaction(async () => {
+          await assertOwner();
+          await this.run('INSERT OR REPLACE INTO archival_embeddings_build VALUES (?, ?, ?)', [id, hash, vector]);
+        });
+      }
+      onProgress({ phase: 'archives', done: i + 1, total: ids.length });
+    }
+    return ids.length;
+  }
+
+  private async activateDesktopArchives(count: number, dimension: number): Promise<void> {
+    const rows = await this.all<{ id: string; hash: string; embedding: Buffer | null }>(
+      'SELECT id, hash, embedding FROM archival_embeddings_build',
+    );
+    const total = await this.get<{ n: number }>('SELECT COUNT(*) AS n FROM archival_memory');
+    if (total?.n !== count || rows.length !== count) throw new Error('EMBEDDING_SOURCE_CHANGED');
+    for (const row of rows) {
+      const input = await this.get<{ content: string }>('SELECT content FROM archival_memory WHERE id=?', [row.id]);
+      if (!input || this.contentSha256(input.content) !== row.hash) throw new Error('EMBEDDING_SOURCE_CHANGED');
+      const values = row.embedding ? decodeEmbedding(row.embedding) : [];
+      if (input.content.trim() ? values.length !== dimension || !values.every(Number.isFinite) || !values.some(Boolean)
+        : row.embedding !== null) throw new Error('EMBEDDING_INVALID_SHADOW_ARCHIVE');
+    }
+    await this.run(`UPDATE archival_memory SET embedding = (SELECT embedding FROM archival_embeddings_build b WHERE b.id=archival_memory.id)`);
+  }
+
+  private async buildEmbeddingIndexes(service: EmbeddingService, onProgress: (progress: RebuildProgress) => void) {
     const profile = service.getUsageProfile();
-    const verifyBeforeActivate = options.verifyBeforeActivate !== false;
-    const specs: EmbeddingIndexSpec[] = [
-      {
-        indexName: 'vec_entities', modelId: profile.modelId, modelRevision: profile.modelRevision,
-        dimension: profile.dimension, usageProfileVersion: profile.usageProfileVersion,
-        serializationVersion: ENTITY_SERIALIZATION_VERSION,
-      },
-      {
-        indexName: 'vec_assertions', modelId: profile.modelId, modelRevision: profile.modelRevision,
-        dimension: profile.dimension, usageProfileVersion: profile.usageProfileVersion,
-        serializationVersion: ASSERTION_SERIALIZATION_VERSION,
-      },
-    ];
+    const desktop = this.usesDesktopProfile(service) && process.env.OMNI_EVALUATION_MODE !== '1';
+    const embed = async (passage: string) => {
+      const result = await service.embedPassage(passage);
+      if (result.model === 'fallback-hash' || service.getStatus?.() === 'hash-fallback'
+        || (desktop && (result.model !== profile.modelId || service.getStatus() !== 'local'))) {
+        throw new Error('EMBEDDING_LOCAL_MODEL_UNAVAILABLE');
+      }
+      if (result.dimensions !== profile.dimension || result.embedding.length !== profile.dimension) {
+        throw new Error(`EMBEDDING_PREFLIGHT_DIMENSION_MISMATCH: expected=${profile.dimension} actual=${result.embedding.length}`);
+      }
+      return result.embedding;
+    };
     const stateKey = 'embedding_rebuild_state';
     const expectedState = {
+      format: 2, // Only resume checkpoints written atomically with validated embeddings.
       fingerprint: profile.fingerprint,
       dimension: profile.dimension,
       entitySerialization: ENTITY_SERIALIZATION_VERSION,
       assertionSerialization: ASSERTION_SERIALIZATION_VERSION,
     };
-    const previousStateRaw = await this.getMeta(stateKey);
-    let resumable = false;
-    if (previousStateRaw) {
-      try {
-        const previous = JSON.parse(previousStateRaw);
-        const shadowTables = await this.all<{ name: string }>(
-          "SELECT name FROM sqlite_master WHERE name IN ('vec_entities_build','vec_assertions_build','entity_embedding_metadata_build','assertion_embedding_metadata_build','entity_embedding_values_build')",
-        );
-        resumable = shadowTables.length === 5
-          && previous.fingerprint === expectedState.fingerprint
-          && Number(previous.dimension) === expectedState.dimension
-          && previous.entitySerialization === expectedState.entitySerialization
-          && previous.assertionSerialization === expectedState.assertionSerialization;
-      } catch { resumable = false; }
-    }
+    // The checkpoint token fences a second database connection (e.g. CLI).
+    // A cancelled worker can neither publish its tables nor overwrite the new job's state.
+    const token = JSON.stringify({ ...expectedState, status: 'building', id: uuidv4() });
+    const assertOwner = async () => {
+      if (await this.getMeta(stateKey) !== token) throw new Error('EMBEDDING_REBUILD_SUPERSEDED');
+    };
+    await this.withTransaction(async () => {
+      const previousStateRaw = (await this.get<{ value: string }>('SELECT value FROM app_meta WHERE key = ?', [stateKey]))?.value;
+      let resumable = false;
+      if (previousStateRaw) {
+        try {
+          const previous = JSON.parse(previousStateRaw);
+          const shadowTables = await this.all<{ name: string }>(
+            "SELECT name FROM sqlite_master WHERE name IN ('vec_entities_build','vec_assertions_build','entity_embedding_metadata_build','assertion_embedding_metadata_build','entity_embedding_values_build')",
+          );
+          resumable = shadowTables.length === 5 && previous.format === expectedState.format && !previous.discard
+            && previous.fingerprint === expectedState.fingerprint
+            && Number(previous.dimension) === expectedState.dimension
+            && previous.entitySerialization === expectedState.entitySerialization
+            && previous.assertionSerialization === expectedState.assertionSerialization;
+        } catch { resumable = false; }
+      }
 
-    if (!resumable) {
-      await this.run('DROP TABLE IF EXISTS vec_entities_build');
-      await this.run('DROP TABLE IF EXISTS vec_assertions_build');
-      await this.run('DROP TABLE IF EXISTS entity_embedding_metadata_build');
-      await this.run('DROP TABLE IF EXISTS assertion_embedding_metadata_build');
-      await this.run('DROP TABLE IF EXISTS entity_embedding_values_build');
-      await this.run(`CREATE VIRTUAL TABLE vec_entities_build USING vec0(
-        entity_id TEXT PRIMARY KEY, embedding FLOAT[${profile.dimension}]
-      )`);
-      await this.run(`CREATE VIRTUAL TABLE vec_assertions_build USING vec0(
-        assertion_id TEXT PRIMARY KEY, embedding FLOAT[${profile.dimension}]
-      )`);
-      await this.run('CREATE TABLE entity_embedding_metadata_build AS SELECT * FROM entity_embedding_metadata WHERE 0');
-      await this.run('CREATE TABLE assertion_embedding_metadata_build AS SELECT * FROM assertion_embedding_metadata WHERE 0');
-      await this.run('CREATE TABLE entity_embedding_values_build(entity_id TEXT PRIMARY KEY, embedding BLOB NOT NULL)');
-      await this.setMeta(stateKey, JSON.stringify({ ...expectedState, status: 'building', startedAt: new Date().toISOString() }));
-    }
+      if (!resumable) {
+        await this.run('DROP TABLE IF EXISTS vec_entities_build');
+        await this.run('DROP TABLE IF EXISTS vec_assertions_build');
+        await this.run('DROP TABLE IF EXISTS entity_embedding_metadata_build');
+        await this.run('DROP TABLE IF EXISTS assertion_embedding_metadata_build');
+        await this.run('DROP TABLE IF EXISTS entity_embedding_values_build');
+        await this.run('DROP TABLE IF EXISTS archival_embeddings_build');
+        await this.run(`CREATE VIRTUAL TABLE vec_entities_build USING vec0(
+          entity_id TEXT PRIMARY KEY, embedding FLOAT[${profile.dimension}]
+        )`);
+        await this.run(`CREATE VIRTUAL TABLE vec_assertions_build USING vec0(
+          assertion_id TEXT PRIMARY KEY, embedding FLOAT[${profile.dimension}]
+        )`);
+        await this.run('CREATE TABLE entity_embedding_metadata_build AS SELECT * FROM entity_embedding_metadata WHERE 0');
+        await this.run('CREATE TABLE assertion_embedding_metadata_build AS SELECT * FROM assertion_embedding_metadata WHERE 0');
+        await this.run('CREATE TABLE entity_embedding_values_build(entity_id TEXT PRIMARY KEY, embedding BLOB NOT NULL)');
+      }
+      if (desktop) {
+        await this.run('CREATE TABLE IF NOT EXISTS archival_embeddings_build(id TEXT PRIMARY KEY, hash TEXT NOT NULL, embedding BLOB)');
+      }
+      await this.setMeta(stateKey, token);
+    });
 
     const entityRows = await this.all<any>(
-      `SELECT * FROM entities
+      `SELECT id, name, type, description, metadata, valid_until FROM entities
        WHERE COALESCE(json_extract(metadata, '$.merged_into'), '') = ''
        ORDER BY created_at, id`,
     );
@@ -3842,30 +4072,30 @@ export class Database {
           'SELECT content_sha256 FROM entity_embedding_metadata_build WHERE entity_id = ?', [entity.id],
         );
         if (!existing || existing.content_sha256 !== contentHash) {
-          if (existing) {
-            await this.run('DELETE FROM vec_entities_build WHERE entity_id = ?', [entity.id]);
-            await this.run('DELETE FROM entity_embedding_metadata_build WHERE entity_id = ?', [entity.id]);
-            await this.run('DELETE FROM entity_embedding_values_build WHERE entity_id = ?', [entity.id]);
-          }
-          const result = await service.embedPassage(passage);
-          if (result.dimensions !== profile.dimension || result.embedding.length !== profile.dimension) {
-            throw new Error(`EMBEDDING_PREFLIGHT_DIMENSION_MISMATCH: expected=${profile.dimension} actual=${result.embedding.length}`);
-          }
-          await this.run('INSERT INTO vec_entities_build(entity_id, embedding) VALUES (?, ?)', [
-            entity.id, Buffer.from(new Float32Array(result.embedding).buffer),
-          ]);
-          await this.run('INSERT INTO entity_embedding_values_build(entity_id, embedding) VALUES (?, ?)', [
-            entity.id, encodeEmbedding(result.embedding),
-          ]);
-          await this.run(
-            `INSERT INTO entity_embedding_metadata_build(
-               entity_id, embedding_model, model_revision, dimension, usage_profile_version,
-               serialization_version, embedded_at, content_sha256, normalized
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [entity.id, profile.modelId, profile.modelRevision, profile.dimension,
-              profile.usageProfileVersion, ENTITY_SERIALIZATION_VERSION, new Date().toISOString(), contentHash,
-              profile.normalize ? 1 : 0],
-          );
+          const embedding = await embed(passage);
+          await this.withTransaction(async () => {
+            await assertOwner();
+            if (existing) {
+              await this.run('DELETE FROM vec_entities_build WHERE entity_id = ?', [entity.id]);
+              await this.run('DELETE FROM entity_embedding_metadata_build WHERE entity_id = ?', [entity.id]);
+              await this.run('DELETE FROM entity_embedding_values_build WHERE entity_id = ?', [entity.id]);
+            }
+            await this.run('INSERT INTO vec_entities_build(entity_id, embedding) VALUES (?, ?)', [
+              entity.id, Buffer.from(new Float32Array(embedding).buffer),
+            ]);
+            await this.run('INSERT INTO entity_embedding_values_build(entity_id, embedding) VALUES (?, ?)', [
+              entity.id, encodeEmbedding(embedding),
+            ]);
+            await this.run(
+              `INSERT INTO entity_embedding_metadata_build(
+                 entity_id, embedding_model, model_revision, dimension, usage_profile_version,
+                 serialization_version, embedded_at, content_sha256, normalized
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              [entity.id, profile.modelId, profile.modelRevision, profile.dimension,
+                profile.usageProfileVersion, ENTITY_SERIALIZATION_VERSION, new Date().toISOString(), contentHash,
+                profile.normalize ? 1 : 0],
+            );
+          });
         }
         entityDone++;
         onProgress?.({ phase: 'entities', done: entityDone, total: entityRows.length });
@@ -3879,41 +4109,40 @@ export class Database {
           'SELECT content_sha256 FROM assertion_embedding_metadata_build WHERE assertion_id = ?', [row.id],
         );
         if (!existing || existing.content_sha256 !== contentHash) {
-          if (existing) {
-            await this.run('DELETE FROM vec_assertions_build WHERE assertion_id = ?', [row.id]);
-            await this.run('DELETE FROM assertion_embedding_metadata_build WHERE assertion_id = ?', [row.id]);
-          }
-          const result = await service.embedPassage(resolved.passage);
-          if (result.dimensions !== profile.dimension || result.embedding.length !== profile.dimension) {
-            throw new Error(`EMBEDDING_PREFLIGHT_DIMENSION_MISMATCH: expected=${profile.dimension} actual=${result.embedding.length}`);
-          }
-          await this.run('INSERT INTO vec_assertions_build(assertion_id, embedding) VALUES (?, ?)', [
-            row.id, Buffer.from(new Float32Array(result.embedding).buffer),
-          ]);
-          await this.run(
-            `INSERT INTO assertion_embedding_metadata_build(
-               assertion_id, embedding_model, model_revision, dimension, usage_profile_version,
-               serialization_version, embedded_at, content_sha256, valid_from, valid_until, invalidated_at, normalized
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [row.id, profile.modelId, profile.modelRevision, profile.dimension,
-              profile.usageProfileVersion, ASSERTION_SERIALIZATION_VERSION, new Date().toISOString(), contentHash,
-              resolved.assertion.valid_from, resolved.assertion.valid_until || null, null,
-              profile.normalize ? 1 : 0],
-          );
+          const embedding = await embed(resolved.passage);
+          await this.withTransaction(async () => {
+            await assertOwner();
+            if (existing) {
+              await this.run('DELETE FROM vec_assertions_build WHERE assertion_id = ?', [row.id]);
+              await this.run('DELETE FROM assertion_embedding_metadata_build WHERE assertion_id = ?', [row.id]);
+            }
+            await this.run('INSERT INTO vec_assertions_build(assertion_id, embedding) VALUES (?, ?)', [
+              row.id, Buffer.from(new Float32Array(embedding).buffer),
+            ]);
+            await this.run(
+              `INSERT INTO assertion_embedding_metadata_build(
+                 assertion_id, embedding_model, model_revision, dimension, usage_profile_version,
+                 serialization_version, embedded_at, content_sha256, valid_from, valid_until, invalidated_at, normalized
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              [row.id, profile.modelId, profile.modelRevision, profile.dimension,
+                profile.usageProfileVersion, ASSERTION_SERIALIZATION_VERSION, new Date().toISOString(), contentHash,
+                resolved.assertion.valid_from, resolved.assertion.valid_until || null, null,
+                profile.normalize ? 1 : 0],
+            );
+          });
         }
         assertionDone++;
         onProgress?.({ phase: 'assertions', done: assertionDone, total: assertionRows.length });
       }
 
-      // Phase 3 guard: never swap in a mixed-generation index. Verify the
-      // shadow build matches the requested profile before activation.
-      if (verifyBeforeActivate) {
-        await this.verifyEmbeddingShadowBuildConsistency(profile, entityDone, assertionDone);
-      }
-
-      const switchedAt = new Date().toISOString();
-      const previousManifests = await this.getEmbeddingIndexManifests();
+      const archiveCount = desktop ? await this.stageDesktopArchives(embed, assertOwner, onProgress) : 0;
       await this.withTransaction(async () => {
+        await assertOwner();
+        // Re-read source content under the same SQLite transaction as the swap.
+        await this.verifyEmbeddingShadowBuildConsistency(profile, entityDone, assertionDone);
+        if (desktop) await this.activateDesktopArchives(archiveCount, profile.dimension);
+        const switchedAt = new Date().toISOString();
+        const previousManifests = await this.getEmbeddingIndexManifests();
         for (const manifest of previousManifests) {
           await this.run(
             'INSERT INTO embedding_index_manifest_history(index_name, manifest_json, archived_at) VALUES (?, ?, ?)',
@@ -3936,61 +4165,26 @@ export class Database {
         await this.run('INSERT INTO entity_embedding_metadata SELECT * FROM entity_embedding_metadata_build');
         await this.run('DELETE FROM assertion_embedding_metadata');
         await this.run('INSERT INTO assertion_embedding_metadata SELECT * FROM assertion_embedding_metadata_build');
-        await this.run('UPDATE entities SET embedding = (SELECT embedding FROM entity_embedding_values_build b WHERE b.entity_id=entities.id)');
+        await this.run(`UPDATE entities SET embedding = (SELECT embedding FROM entity_embedding_values_build b WHERE b.entity_id=entities.id)
+          WHERE id IN (SELECT entity_id FROM entity_embedding_metadata_build)`);
         await this.run('DELETE FROM embedding_index_manifests');
-        for (const spec of specs) {
-          await this.run(
-            `INSERT INTO embedding_index_manifests(
-              index_name, model_id, model_revision, dimension, usage_profile_version,
-              serialization_version, status, created_at, activated_at, content_count
-            ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
-            [spec.indexName, spec.modelId, spec.modelRevision, spec.dimension,
-              spec.usageProfileVersion, spec.serializationVersion, switchedAt, switchedAt,
-              spec.indexName === 'vec_entities' ? entityDone : assertionDone],
-          );
-        }
+        await this.writeActiveIndexes(profile, entityDone, assertionDone);
         await this.run('DROP TABLE entity_embedding_metadata_build');
         await this.run('DROP TABLE assertion_embedding_metadata_build');
         await this.run('DROP TABLE entity_embedding_values_build');
+        await this.run('DROP TABLE IF EXISTS archival_embeddings_build');
         await this.run('DROP TABLE vec_entities_build');
         await this.run('DROP TABLE vec_assertions_build');
         await this.run('DELETE FROM app_meta WHERE key = ?', [stateKey]);
-        await this.exec(`
-          CREATE TRIGGER invalidate_assertion_vector_after_update
-          AFTER UPDATE OF subject_id, predicate, original_predicate, object_id, literal_value,
-            literal_type, confidence, source_span, provenance, observed_at, event_time,
-            valid_from, valid_until, invalidated_at ON assertions
-          BEGIN
-            DELETE FROM vec_assertions WHERE assertion_id = NEW.id;
-            DELETE FROM assertion_embedding_metadata WHERE assertion_id = NEW.id;
-          END;
-          CREATE TRIGGER invalidate_assertions_after_entity_text_update
-          AFTER UPDATE OF name, description, metadata ON entities
-          BEGIN
-            DELETE FROM vec_assertions
-              WHERE assertion_id IN (
-                SELECT id FROM assertions WHERE subject_id = NEW.id OR object_id = NEW.id
-              );
-            DELETE FROM assertion_embedding_metadata
-              WHERE assertion_id IN (
-                SELECT id FROM assertions WHERE subject_id = NEW.id OR object_id = NEW.id
-              );
-          END;
-        `);
+        await this.exec(ASSERTION_VECTOR_TRIGGERS);
       });
-      this.vecDimension = profile.dimension;
-      this.assertionVecDimension = profile.dimension;
-      this.vecDimensionResolved = true;
-      this.assertionVecDimensionResolved = true;
-      await this.setMeta('embedding_model', profile.modelId);
-      await this.setMeta('embedding_usage_profile', profile.fingerprint);
-      await this.run("DELETE FROM app_meta WHERE key='embedding_rebuild_required'");
+      this.attachEmbeddingService(service);
       return { entities: entityDone, assertions: assertionDone };
     } catch (error) {
-      await this.setMeta(stateKey, JSON.stringify({
-        ...expectedState, status: 'interrupted', entityDone, assertionDone,
-        updatedAt: new Date().toISOString(), error: error instanceof Error ? error.message : String(error),
-      }));
+      const discard = error instanceof Error && /^EMBEDDING_(SERIALIZATION_MIX|INVALID_SHADOW|SOURCE_CHANGED)/.test(error.message);
+      await this.run('UPDATE app_meta SET value=? WHERE key=? AND value=?', [JSON.stringify({
+        ...expectedState, status: 'interrupted', entityDone, assertionDone, discard, updatedAt: new Date().toISOString(),
+      }), stateKey, token]);
       throw error;
     }
   }
@@ -4005,7 +4199,7 @@ export class Database {
     staleVectors: number;
   }> {
     const entityActive = (await this.get<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM entities WHERE json_extract(metadata, '$.merged_into') IS NULL",
+      "SELECT COUNT(*) AS count FROM entities WHERE COALESCE(json_extract(metadata, '$.merged_into'), '') = ''",
     ))?.count || 0;
     const assertionActive = (await this.get<{ count: number }>(
       'SELECT COUNT(*) AS count FROM assertions WHERE invalidated_at IS NULL',
@@ -4054,15 +4248,6 @@ export class Database {
     };
   }
 
-  private async _resolveAssertionVecDimension(): Promise<void> {
-    if (this.assertionVecDimensionResolved) return;
-    this.assertionVecDimensionResolved = true;
-    const row = await this.get<{ sql: string }>(
-      "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_assertions'",
-    );
-    const match = row?.sql?.match(/\[\s*(\d+)\s*\]/);
-    if (match) this.assertionVecDimension = Number(match[1]);
-  }
 
   // ── 图分析洞见查询 ──
 

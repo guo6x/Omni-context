@@ -57,7 +57,8 @@ describe('explicit embedding index manifests', () => {
     expect(table?.sql).toContain('FLOAT[1024]');
   });
 
-  it('uses durable entity blobs before a fresh install receives an explicit profile rebuild', async () => {
+  it('uses durable entity blobs on a legacy unmanaged 384-dimensional database until explicitly rebuilt', async () => {
+    await db.exec('DROP TABLE vec_entities; CREATE VIRTUAL TABLE vec_entities USING vec0(entity_id TEXT PRIMARY KEY, embedding FLOAT[384])');
     db.attachEmbeddingService({
       getUsageProfile: () => ({ dimension: 1024 }),
     } as any);
@@ -78,7 +79,7 @@ describe('explicit embedding index manifests', () => {
     expect(await db.getEmbeddingIndexManifest('vec_entities')).toBeUndefined();
   });
 
-  it('keeps relationship assertions durable before a fresh install receives an explicit profile rebuild', async () => {
+  it('keeps relationship assertions durable on an unmanaged database before an explicit rebuild', async () => {
     db.attachEmbeddingService({
       embedPassage: async () => ({ embedding: new Array(1024).fill(0.01), dimensions: 1024 }),
       getUsageProfile: () => ({ dimension: 1024 }),

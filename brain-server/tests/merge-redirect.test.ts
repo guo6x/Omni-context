@@ -23,6 +23,24 @@ describe('Task 11: confirmMerge redirects graph edges onto canonical entity', ()
     await db.runMigrations();
   });
 
+  it('restores a pre-upgrade merge without attempting to insert 384-dimensional bytes into a 1024 index', async () => {
+    await db.exec('DROP TABLE vec_entities; CREATE VIRTUAL TABLE vec_entities USING vec0(entity_id TEXT PRIMARY KEY, embedding FLOAT[384])');
+    await seedTwoEntitiesWithEdges();
+    const original = [1, ...Array(383).fill(0)];
+    await db.updateEntity('alias-svc', { embedding: original });
+    await confirmMerge(db, 'merge-1');
+    const saved = await db.get<{ snapshot: string }>("SELECT snapshot FROM entity_merge_audit WHERE alias_id='alias-svc'");
+    expect(JSON.parse(saved!.snapshot).vec_entities).toHaveLength(1);
+    await db.rebuildAllEmbeddings({
+      ...testEmbeddingService, getConfiguredMode: () => 'local',
+      getInfo: () => ({ ...testEmbeddingService.getInfo(), modelSha256Verified: true }),
+    } as any);
+    await revertMerge(db, 'merge-1');
+    expect((await db.getEntity('alias-svc'))?.embedding).toHaveLength(1024);
+    expect(await db.get("SELECT length(embedding) AS n FROM vec_entities WHERE entity_id='alias-svc'")).toEqual({ n: 4096 });
+    expect(await db.get("SELECT snapshot FROM entity_merge_audit WHERE alias_id='alias-svc'")).toEqual(saved);
+  });
+
   async function seedTwoEntitiesWithEdges() {
     // canonical entity
     await db.addEntity({
@@ -360,7 +378,7 @@ describe('Task 13: merge then revert restores every persisted surface', () => {
     await db.addEntity({
       id: 'alias-full', name: 'Alias', type: 'concept', description: 'alias searchable text',
       metadata: { owner: 'alice', nested: { retained: true } },
-      embedding: Array.from({ length: 384 }, (_, index) => index / 384),
+      embedding: Array.from({ length: 1024 }, (_, index) => index / 1024),
     });
     await db.addEntity({ id: 'target-full', name: 'Target', type: 'concept', description: 'target' });
 
